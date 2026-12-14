@@ -1,9 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "metal_mfg.h"
+#include "metal_mfg_presenter.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 // Render a deterministic moving 2D/3D-like scene at normalized time t in [0, 1]
 // with known exact analytical motion vectors (panning grid + moving foreground box).
@@ -190,11 +192,195 @@ int main(void) {
             printf("  x%u (%u gen frames @ 1080p): burst_gpu=%.3f ms (%.3f ms/gen-frame) | avg_PSNR=%.2f dB, min_PSNR=%.2f dB\n",
                    M, gen_count, gpu_ms, gpu_ms / (double)gen_count, avg_psnr, min_psnr);
 
-            if (min_psnr < 28.0) {
+            if (min_psnr < 34.0) {
                 fprintf(stderr, "FAIL: PSNR too low for x%u (%.2f dB)\n", M, min_psnr);
                 return 4;
             }
             metal_mfg_destroy(ctx);
+        }
+
+        // ---- Headless presenter monotonic ordering / stale-drop unit check ----
+        {
+            const uint32_t PW = 640, PH = 360;
+            MTLTextureDescriptor *p_rgba =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:PW height:PH mipmapped:NO];
+            p_rgba.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            p_rgba.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *p_depth =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                   width:PW height:PH mipmapped:NO];
+            p_depth.usage = MTLTextureUsageShaderRead;
+            p_depth.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *p_mv =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:PW height:PH mipmapped:NO];
+            p_mv.usage = MTLTextureUsageShaderRead;
+            p_mv.storageMode = MTLStorageModeShared;
+
+            uint8_t *p_prev_cpu = calloc((size_t)PW * PH * 4, 1);
+            uint8_t *p_curr_cpu = calloc((size_t)PW * PH * 4, 1);
+            uint8_t *p_ui_cpu = calloc((size_t)PW * PH * 4, 1);
+            float *p_depth_cpu = calloc((size_t)PW * PH, sizeof(float));
+            float *p_mv_cpu = calloc((size_t)PW * PH * 2, sizeof(float));
+            for (uint32_t y = 0; y < PH; ++y) {
+                for (uint32_t x = 0; x < PW; ++x) {
+                    size_t i = (size_t)y * PW + x;
+                    p_prev_cpu[i * 4 + 0] = (uint8_t)(x & 0xFF);
+                    p_prev_cpu[i * 4 + 1] = (uint8_t)(y & 0xFF);
+                    p_prev_cpu[i * 4 + 2] = 120;
+                    p_prev_cpu[i * 4 + 3] = 255;
+                    p_curr_cpu[i * 4 + 0] = (uint8_t)((x + 3) & 0xFF);
+                    p_curr_cpu[i * 4 + 1] = (uint8_t)((y + 1) & 0xFF);
+                    p_curr_cpu[i * 4 + 2] = 140;
+                    p_curr_cpu[i * 4 + 3] = 255;
+                    p_ui_cpu[i * 4 + 0] = 255;
+                    p_ui_cpu[i * 4 + 1] = 255;
+                    p_ui_cpu[i * 4 + 2] = 255;
+                    p_ui_cpu[i * 4 + 3] = 0; // fully transparent HUD overlay
+                    p_depth_cpu[i] = 0.25f;
+                    p_mv_cpu[i * 2 + 0] = -3.0f / (float)PW;
+                    p_mv_cpu[i * 2 + 1] = -1.0f / (float)PH;
+                }
+            }
+            id<MTLTexture> p_tex_prev = [device newTextureWithDescriptor:p_rgba];
+            id<MTLTexture> p_tex_curr = [device newTextureWithDescriptor:p_rgba];
+            id<MTLTexture> p_tex_ui = [device newTextureWithDescriptor:p_rgba];
+            id<MTLTexture> p_tex_depth = [device newTextureWithDescriptor:p_depth];
+            id<MTLTexture> p_tex_mv = [device newTextureWithDescriptor:p_mv];
+            MTLRegion pregion = MTLRegionMake2D(0, 0, PW, PH);
+            [p_tex_prev replaceRegion:pregion mipmapLevel:0 withBytes:p_prev_cpu bytesPerRow:PW * 4];
+            [p_tex_curr replaceRegion:pregion mipmapLevel:0 withBytes:p_curr_cpu bytesPerRow:PW * 4];
+            [p_tex_ui replaceRegion:pregion mipmapLevel:0 withBytes:p_ui_cpu bytesPerRow:PW * 4];
+            [p_tex_depth replaceRegion:pregion mipmapLevel:0 withBytes:p_depth_cpu bytesPerRow:PW * sizeof(float)];
+            [p_tex_mv replaceRegion:pregion mipmapLevel:0 withBytes:p_mv_cpu bytesPerRow:PW * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs p_inputs = {
+                .color_prev = (__bridge void *)p_tex_prev,
+                .color_curr = (__bridge void *)p_tex_curr,
+                .depth_curr = (__bridge void *)p_tex_depth,
+                .motion_vectors = (__bridge void *)p_tex_mv,
+            };
+
+            MetalMfgConfig pcfg = {
+                .width = PW,
+                .height = PH,
+                .multiplier = 6,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+            };
+            MetalMfgPresenter *pres =
+                metal_mfg_presenter_create((__bridge void *)device, (__bridge void *)queue, NULL, &pcfg);
+            if (!pres) {
+                fprintf(stderr, "FAIL: headless presenter create failed\n");
+                return 5;
+            }
+            MetalMfgPresenterStats st;
+            metal_mfg_presenter_get_stats(pres, &st);
+            if (st.monotonic_violations != 0 || st.frames_presented != 0) {
+                fprintf(stderr, "FAIL: presenter initial stats invalid\n");
+                return 6;
+            }
+
+            // Submit 1: all 6 output frames must present in monotonic order.
+            if (!metal_mfg_presenter_submit(pres, &p_inputs, (__bridge void *)p_tex_ui, 0.03)) {
+                fprintf(stderr, "FAIL: presenter submit 1 rejected\n");
+                return 7;
+            }
+            double wait_s = 0.0;
+            do {
+                metal_mfg_presenter_get_stats(pres, &st);
+                if (st.frames_presented >= 6) break;
+                usleep(500);
+                wait_s += 0.0005;
+            } while (wait_s < 1.0);
+            if (st.frames_presented != 6 || st.intermediates_presented != 5 ||
+                st.real_frames_presented != 1 || st.stale_drops != 0 ||
+                st.monotonic_violations != 0 || st.active_multiplier != 6 ||
+                st.frames_submitted != 1) {
+                fprintf(stderr,
+                        "FAIL: presenter ordering stats: presented=%llu interp=%llu real=%llu stale=%llu violations=%llu\n",
+                        (unsigned long long)st.frames_presented,
+                        (unsigned long long)st.intermediates_presented,
+                        (unsigned long long)st.real_frames_presented,
+                        (unsigned long long)st.stale_drops,
+                        (unsigned long long)st.monotonic_violations);
+                return 8;
+            }
+            printf("  presenter headless: 6 frames ordered (5 interp + real), monotonic_violations=0, submit_cpu=%.3f ms, burst_gpu=%.3f ms\n",
+                   st.last_submit_cpu_ms, st.last_gpu_ms);
+
+            // Submit 2+3: a newer real frame arrives mid-burst/mid-presentation -> stale skip.
+            uint64_t base_presented = st.frames_presented;
+            if (!metal_mfg_presenter_submit(pres, &p_inputs, NULL, 0.04)) {
+                fprintf(stderr, "FAIL: presenter submit A rejected\n");
+                return 9;
+            }
+            wait_s = 0.0;
+            do {
+                metal_mfg_presenter_get_stats(pres, &st);
+                if (st.frames_presented >= base_presented + 1) break;
+                usleep(100);
+                wait_s += 0.0001;
+            } while (wait_s < 1.0);
+            if (!metal_mfg_presenter_submit(pres, &p_inputs, (__bridge void *)p_tex_ui, 0.04)) {
+                fprintf(stderr, "FAIL: presenter submit B rejected\n");
+                return 10;
+            }
+            usleep(90000); // B needs at most 6 * 6.67 ms to finish
+            metal_mfg_presenter_get_stats(pres, &st);
+            if (st.frames_submitted != 3 || st.stale_drops == 0 ||
+                st.monotonic_violations != 0 ||
+                st.frames_presented < base_presented + 6) {
+                fprintf(stderr,
+                        "FAIL: presenter stale stats: submitted=%llu presented=%llu stale_drops=%llu violations=%llu\n",
+                        (unsigned long long)st.frames_submitted,
+                        (unsigned long long)st.frames_presented,
+                        (unsigned long long)st.stale_drops,
+                        (unsigned long long)st.monotonic_violations);
+                return 11;
+            }
+            printf("  presenter stale skip: stale_drops=%llu, frames_presented=%llu, monotonic_violations=0\n",
+                   (unsigned long long)st.stale_drops,
+                   (unsigned long long)st.frames_presented);
+            metal_mfg_presenter_destroy(pres);
+
+            // x1 pass-through headless check (no interpolation context).
+            MetalMfgConfig x1cfg = pcfg;
+            x1cfg.multiplier = 1;
+            MetalMfgPresenter *p1 =
+                metal_mfg_presenter_create((__bridge void *)device, (__bridge void *)queue, NULL, &x1cfg);
+            if (!p1) {
+                fprintf(stderr, "FAIL: x1 presenter create failed\n");
+                return 12;
+            }
+            if (!metal_mfg_presenter_submit(p1, &p_inputs, NULL, 0.03)) {
+                fprintf(stderr, "FAIL: x1 presenter submit failed\n");
+                return 13;
+            }
+            wait_s = 0.0;
+            do {
+                metal_mfg_presenter_get_stats(p1, &st);
+                if (st.frames_presented >= 1) break;
+                usleep(500);
+                wait_s += 0.0005;
+            } while (wait_s < 1.0);
+            if (st.frames_presented != 1 || st.real_frames_presented != 1 ||
+                st.intermediates_presented != 0 || st.monotonic_violations != 0 ||
+                st.active_multiplier != 1) {
+                fprintf(stderr, "FAIL: x1 presenter stats invalid\n");
+                return 14;
+            }
+            printf("  presenter x1 pass-through: 1 real frame, monotonic_violations=0\n");
+            metal_mfg_presenter_destroy(p1);
+
+            free(p_prev_cpu);
+            free(p_curr_cpu);
+            free(p_ui_cpu);
+            free(p_depth_cpu);
+            free(p_mv_cpu);
         }
 
         free(prev_cpu);

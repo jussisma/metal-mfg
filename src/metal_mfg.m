@@ -79,8 +79,9 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
             return NULL;
         }
 
+        // RGBA16F: xy = prepared motion vector, z = depth-edge discontinuity mask, w = reserved
         MTLTextureDescriptor *mv_desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                width:config->width
                                                               height:config->height
                                                            mipmapped:NO];
@@ -144,13 +145,7 @@ static void encode_prepare_mv(
     [enc endEncoding];
 }
 
-static void encode_interp_only(
-    MetalMfgContext *ctx,
-    id<MTLCommandBuffer> cb,
-    const MetalMfgFrameInputs *inputs,
-    float t,
-    id<MTLTexture> out_color
-) {
+static MfgParams make_interp_params(const MetalMfgContext *ctx, const MetalMfgFrameInputs *inputs, float t) {
     MfgParams params = {
         .width = ctx->config.width,
         .height = ctx->config.height,
@@ -161,6 +156,20 @@ static void encode_interp_only(
         .reversed_z = ctx->config.reversed_z ? 1u : 0u,
         ._pad = 0u,
     };
+    return params;
+}
+
+static void encode_interp_only(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs,
+    float t,
+    id<MTLTexture> out_color
+) {
+    MfgParams params = make_interp_params(ctx, inputs, t);
+
+    id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
+    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_tex;
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:ctx->pso_interpolate];
@@ -168,6 +177,7 @@ static void encode_interp_only(
     [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
     [enc setTexture:ctx->mv_prepared atIndex:2];
     [enc setTexture:out_color atIndex:3];
+    [enc setTexture:depth_tex atIndex:4];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
 
     MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
@@ -210,12 +220,27 @@ bool metal_mfg_encode_burst(
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
-        // Prepare motion vector field ONCE per real frame, then synthesize all (M - 1) frames!
+        // Prepare motion vector field ONCE per real frame, then synthesize all (M - 1)
+        // frames in a single compute encoder to minimize encoder-switch overhead.
         encode_prepare_mv(ctx, cb, inputs);
+        id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
+        id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_tex;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_interpolate];
+        [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
+        [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
+        [enc setTexture:ctx->mv_prepared atIndex:2];
+        [enc setTexture:depth_tex atIndex:4];
+        MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
+        MTLSize tg = MTLSizeMake(16, 16, 1);
         for (uint32_t i = 0; i < out_count; ++i) {
             float t = (float)(i + 1) / (float)ctx->config.multiplier;
-            encode_interp_only(ctx, cb, inputs, t, (__bridge id<MTLTexture>)out_textures[i]);
+            MfgParams params = make_interp_params(ctx, inputs, t);
+            [enc setTexture:(__bridge id<MTLTexture>)out_textures[i] atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:0];
+            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
         }
+        [enc endEncoding];
         ctx->stats.frames_generated += out_count;
         return true;
     }
