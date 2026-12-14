@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "metal_mfg.h"
+#include "mfg_shader_embed.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,6 @@ struct MetalMfgContext {
 };
 
 static NSString *load_shader_source(void) {
-    // Try relative to cwd and relative to dylib directory
     NSArray<NSString *> *candidates = @[
         @"shaders/mfg_interpolate.metal",
         @"../shaders/mfg_interpolate.metal",
@@ -35,7 +35,7 @@ static NSString *load_shader_source(void) {
         NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         if (src) return src;
     }
-    return nil;
+    return [NSString stringWithUTF8String:MFG_SHADER_EMBED];
 }
 
 MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config) {
