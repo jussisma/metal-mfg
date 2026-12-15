@@ -1195,7 +1195,13 @@ static inline float3 mfg_extrapolate_pixel(
         uv_src = uv + disp;
     }
 
-    const bool oob = (uv_src.x < 0.0f || uv_src.x > 1.0f || uv_src.y < 0.0f || uv_src.y > 1.0f);
+    const float2 edge_pad = 3.0f * inv_size;
+    const bool near_border_exit =
+        (uv_src.x < edge_pad.x && mv.x < -0.5f * inv_size.x) ||
+        (uv_src.x > 1.0f - edge_pad.x && mv.x > 0.5f * inv_size.x) ||
+        (uv_src.y < edge_pad.y && mv.y < -0.5f * inv_size.y) ||
+        (uv_src.y > 1.0f - edge_pad.y && mv.y > 0.5f * inv_size.y);
+    const bool oob = (uv_src.x < 0.0f || uv_src.x > 1.0f || uv_src.y < 0.0f || uv_src.y > 1.0f || near_border_exit);
     float3 rgb;
 
     if (oob) {
