@@ -27,7 +27,7 @@ typedef struct MfgParams {
     float ghosting_strictness;
     float mv_divergence_px;
     float photometric_floor;
-    uint32_t _pad2;
+    uint32_t has_depth_prev;
 } MfgParams;
 
 typedef struct MfgCalibParams {
@@ -89,6 +89,7 @@ struct MetalMfgContext {
     MTLPixelFormat mtlfx_mv_fmt;
     bool mtlfx_tried;
     bool mtlfx_primed;
+    __weak id<MTLTexture> mtlfx_last_curr;
 #endif
 
     MetalMfgConfig config;
@@ -270,7 +271,7 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .ghosting_strictness = strict,
         .mv_divergence_px = METAL_MFG_DEFAULT_MV_DIVERGENCE_PX,
         .photometric_floor = 0.0f,
-        ._pad2 = 0u,
+        .has_depth_prev = inputs->depth_prev != NULL ? 1u : 0u,
     };
     return params;
 }
@@ -408,6 +409,7 @@ static void encode_interp_dispatch(
 ) {
     MfgParams params = make_interp_params(ctx, inputs, t);
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
+    id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
 
     [enc setComputePipelineState:ctx->pso_interpolate];
     [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
@@ -415,6 +417,7 @@ static void encode_interp_dispatch(
     [enc setTexture:ctx->mv_prepared atIndex:2];
     [enc setTexture:out_color atIndex:3];
     [enc setTexture:depth_tex atIndex:4];
+    [enc setTexture:depth_prev_tex atIndex:5];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
@@ -590,8 +593,8 @@ static bool ensure_mtlfx(MetalMfgContext *ctx, id<MTLTexture> color, id<MTLTextu
         desc.outputTextureFormat = cfmt;
         desc.depthTextureFormat = dfmt;
         desc.motionTextureFormat = mfmt;
-        desc.inputWidth = ctx->config.width;
-        desc.inputHeight = ctx->config.height;
+        desc.inputWidth = mv.width;
+        desc.inputHeight = mv.height;
         desc.outputWidth = ctx->config.width;
         desc.outputHeight = ctx->config.height;
 
@@ -655,9 +658,9 @@ static bool encode_mtlfx_frame(
         interp.outputTexture = ctx->mtlfx_scratch;
         float sx = ctx->config.mv_scale_x == 0.0f ? 1.0f : ctx->config.mv_scale_x;
         float sy = ctx->config.mv_scale_y == 0.0f ? 1.0f : ctx->config.mv_scale_y;
-        // Raw MV * mv_scale = normalized UV delta; MetalFX consumes pixel deltas.
-        interp.motionVectorScaleX = sx * (float)ctx->config.width;
-        interp.motionVectorScaleY = sy * (float)ctx->config.height;
+        // Raw MV * mv_scale = normalized UV delta; MetalFX consumes input-resolution pixel deltas.
+        interp.motionVectorScaleX = sx * (float)mv_tex.width;
+        interp.motionVectorScaleY = sy * (float)mv_tex.height;
         interp.depthReversed = ctx->config.reversed_z ? YES : NO;
         interp.deltaTime = 1.0f / 60.0f;
         interp.nearPlane = 0.1f;
@@ -677,7 +680,7 @@ static bool encode_mtlfx_frame(
                 [interp encodeToCommandBuffer:cb];
                 interp.shouldResetHistory = NO;
                 [interp encodeToCommandBuffer:cb];
-            } else {
+            } else if (ctx->mtlfx_last_curr != color_prev) {
                 interp.colorTexture = color_prev;
                 interp.prevColorTexture = color_prev;
                 interp.shouldResetHistory = NO;
@@ -688,6 +691,7 @@ static bool encode_mtlfx_frame(
             interp.shouldResetHistory = NO;
             [interp encodeToCommandBuffer:cb];
             ctx->mtlfx_primed = true;
+            ctx->mtlfx_last_curr = color_curr;
         } @catch (NSException *ex) {
             fprintf(stderr, "[metal-mfg] MetalFX encode failed: %s\n", ex.reason.UTF8String);
             return false;

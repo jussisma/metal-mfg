@@ -13,7 +13,7 @@ struct MfgParams {
     float ghosting_strictness; // [0, 1] anti-ghosting aggressiveness
     float mv_divergence_px;    // silhouette divergence threshold in pixels
     float photometric_floor;   // reserved (0 -> derived from ghosting_strictness)
-    uint _pad2;
+    uint has_depth_prev;
 };
 
 struct MfgFlowParams {
@@ -500,6 +500,7 @@ kernel void mfg_interpolate_frame(
     texture2d<float, access::sample> mv_field [[texture(2)]],
     texture2d<float, access::write> out_color [[texture(3)]],
     texture2d<float, access::sample> depth_tex [[texture(4)]],
+    texture2d<float, access::sample> depth_prev_tex [[texture(5)]],
     constant MfgParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -617,7 +618,25 @@ kernel void mfg_interpolate_frame(
         // guess inside an ambiguous occlusion band: the true surface boundary sits at
         // prev + t * (curr - prev), so the closer frame is right for (1 - t) of it.
         float w_hard = (p.t < 0.5f) ? 0.0f : 1.0f;
-        if (has_depth) {
+        bool has_depth_prev = (p.has_depth_prev != 0u) && has_depth;
+        if (has_depth_prev) {
+            // Exact two-frame depth occlusion test: if the warped prev sample lands on
+            // a closer foreground occluder (e.g. a stationary character while the camera
+            // orbits), reject c_prev completely (w_curr = 1.0) so no double silhouette
+            // can bleed onto the newly exposed background.
+            float dp = depth_prev_tex.sample(nea, uv_prev_c).x;
+            float dc = depth_ready ? d_curr : depth_tex.sample(nea, uv_curr_c).x;
+            float occ_thresh = max(0.004f, 0.03f * max(abs(dc), abs(dp)));
+            bool prev_is_occluder = reversed_z ? (dp > dc + occ_thresh) : (dp < dc - occ_thresh);
+            bool curr_is_occluder = reversed_z ? (dc > dp + occ_thresh) : (dc < dp - occ_thresh);
+            if (prev_is_occluder) {
+                w_hard = 1.0f;
+                soft = 0.0f;
+            } else if (curr_is_occluder) {
+                w_hard = 0.0f;
+                soft = 0.0f;
+            }
+        } else if (has_depth) {
             if (curr_is_bg_edge) {
                 w_hard = 1.0f;
             } else if (curr_is_fg_edge) {
