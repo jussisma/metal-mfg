@@ -907,12 +907,28 @@ static inline float3 mfg_interpolate_pixel(
         float w_hard = (t < 0.5f) ? 0.0f : 1.0f;
         bool has_depth_prev = (p.has_depth_prev != 0u) && has_depth;
         if (has_depth_prev) {
-            // Exact two-frame depth occlusion test: if the warped prev sample lands on
-            // a closer foreground occluder (e.g. a stationary character while the camera
-            // orbits), reject c_prev completely (w_curr = 1.0) so no double silhouette
-            // can bleed onto the newly exposed background.
+            // Exact two-frame depth occlusion test with +/-2 px closest-depth rim
+            // dilation when photometric residual is present: prevents 1-2 px TAA
+            // hair/silhouette edges (especially with lower-res depth, e.g. 720p ->
+            // 1080p) from slipping past a single-tap depth test and projecting a
+            // thin floating outline at distance (1-t)*bg_mv on fast camera pans.
             float dp = depth_prev_tex.sample(nea, uv_prev_c).x;
             float dc = depth_ready ? d_curr : depth_tex.sample(nea, uv_curr_c).x;
+            if (inconsistency > 0.01f || guard > 0.01f) {
+                const float2 rim_off[8] = {
+                    float2(-1.0f,  0.0f), float2( 1.0f,  0.0f),
+                    float2( 0.0f, -1.0f), float2( 0.0f,  1.0f),
+                    float2(-2.5f,  0.0f), float2( 2.5f,  0.0f),
+                    float2( 0.0f, -2.5f), float2( 0.0f,  2.5f)
+                };
+                for (uint ri = 0u; ri < 8u; ++ri) {
+                    float2 off = rim_off[ri] * inv_size;
+                    float dpn = depth_prev_tex.sample(nea, clamp(uv_prev_c + off, float2(0.0f), float2(1.0f))).x;
+                    float dcn = depth_tex.sample(nea, clamp(uv_curr_c + off, float2(0.0f), float2(1.0f))).x;
+                    dp = reversed_z ? max(dp, dpn) : min(dp, dpn);
+                    dc = reversed_z ? max(dc, dcn) : min(dc, dcn);
+                }
+            }
             float occ_thresh = max(0.004f, 0.03f * max(abs(dc), abs(dp)));
             bool prev_is_occluder = reversed_z ? (dp > dc + occ_thresh) : (dp < dc - occ_thresh);
             bool curr_is_occluder = reversed_z ? (dc > dp + occ_thresh) : (dc < dp - occ_thresh);
