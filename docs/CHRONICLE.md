@@ -220,6 +220,31 @@ ordering or timing assertion failure.
 
 ---
 
+## v0.5 — Two-frame `depth_prev` occlusion rejection & Hybrid MTLFX input-res fix (`f213999`)
+
+**Date:** 2026-12-15
+
+### Motivation (live 120 FPS renderer test)
+
+Live 1080p x4 testing on Apple M4 Max (30 real FPS → 116–126 FPS shown, GPU 37–60%) surfaced three concrete field findings:
+
+1. **Static-frame auto-calibration trap:** running `auto_calibrate_mv` on a completely still loading frame (zero MVs) caused all 8 candidates to tie, picking UV scale `1.0` instead of pixel scale `1/in_w` and producing horizontal edge-clamp streaks. Fix: explicit pixel-to-UV scale when known, and defer auto-calibration until non-zero motion is observed.
+2. **Stationary foreground character over fast-orbiting background (ADR-002 §5 in the wild):** when the camera orbited a foreground subject (`MV ≈ 0`) over a background shifting ~30 px/frame, warping `uv + t * mv` into `color_prev` landed inside the subject's silhouette, causing a faint double face/outline at `t < 0.5`.
+3. **Hybrid `MTLFXFrameInterpolator` sub-res MV scaling:** when the engine supplied `1280×720` depth/MV textures with `1920×1080` color, `ensure_mtlfx` had configured `inputWidth/Height = 1920×1080` and scaled MVs by `1920/1080` (1.5× too large), and re-primed twice per frame.
+
+### What changed (`f213999`)
+
+1. Appended optional `void *depth_prev` to `MetalMfgFrameInputs` (zero-init backward compatible) and bound `depth_prev_tex [[texture(5)]]` in `mfg_interpolate_frame`.
+2. Exact two-frame depth occlusion test: compares `depth_prev(uv_prev)` against `depth_curr(uv_curr)` with reversed-Z support; if `prev` is significantly closer (foreground occluding exposed background), forces `w_curr = 1.0, soft = 0.0` (and symmetrically `w_curr = 0.0` if `curr` is the occluder).
+3. Fixed `ensure_mtlfx` to use `mv.width × mv.height` as `inputWidth/Height`, scaled `motionVectorScaleX/Y` by `mv.width / mv.height`, and tracked `mtlfx_last_curr` so steady-state live rendering calls `MTLFXFrameInterpolator` once per real frame instead of twice.
+
+### Measurements (`make test`, M4 Max, macOS 27.0)
+
+- `x2`: 0.330 ms | `x4`: 0.512 ms | `x6`: 0.638 ms (all `SSIM >= 0.9956`, universal `x86_64 arm64`, 0 warnings).
+- Live 1080p x4 gameplay verification: eliminated the double-face disocclusion halo around orbiting foreground characters; only mild residual edge ghosting remains at `t = 0.25 / 0.75` (addressed next in v0.6 via hierarchical midpoint chaining, `mv_prev`, and neighborhood color clamping).
+
+---
+
 ## Lessons learned (cumulative)
 
 1. **Flicker is a scheduling bug.** Every frame can be pixel-perfect and the
