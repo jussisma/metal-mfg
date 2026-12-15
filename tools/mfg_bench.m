@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 // Deterministic 1080p synthetic benchmark scene: panning textured background +
 // moving foreground slab with exact analytic motion vectors and depth.
@@ -211,6 +212,7 @@ int main(void) {
                "-------\n");
 
         bool failed = false;
+        uint64_t table_false_cuts = 0;
         for (size_t mi = 0; mi < 2; ++mi) {
             MetalMfgMode mode = modes[mi];
             for (size_t k = 0; k < sizeof(multipliers) / sizeof(multipliers[0]); ++k) {
@@ -278,6 +280,10 @@ int main(void) {
                 double holdback_ms = (mode == METAL_MFG_MODE_EXTRAPOLATE)
                     ? 0.0
                     : (1.0 - 1.0 / (double)M) * (1000.0 / 30.0);
+                usleep(500);
+                MetalMfgStats bstats;
+                metal_mfg_get_stats(ctx, &bstats);
+                table_false_cuts += bstats.scene_cuts_detected;
 
                 printf("%-12s %5ux %7u %14.3f %12.3f %12.2f %12.2f %10.4f %15.2f\n",
                        mode_names[mi], M, gen, best_ms, best_ms / (double)gen,
@@ -288,6 +294,91 @@ int main(void) {
         if (failed) return 4;
         printf("Holdback is theoretical real-frame latency at 30 FPS real input "
                "(interpolate) or 0.0 ms (zero-holdback extrapolate).\n");
+
+        // ---- v0.9 GPU scene-cut guard sanity (x10 zero-holdback extrapolate) ----
+        {
+            for (uint32_t y = 0; y < H; ++y) {
+                float fy = (float)y / (float)(H > 1 ? H - 1 : 1);
+                for (uint32_t x = 0; x < W; ++x) {
+                    size_t i = (size_t)y * W + x;
+                    bool white = (((x / 32u) ^ (y / 32u)) & 1u) != 0u;
+                    prev_cpu[i * 4 + 0] = white ? 255u : 0u;
+                    prev_cpu[i * 4 + 1] = white ? 0u : 255u;
+                    prev_cpu[i * 4 + 2] = white ? 255u : 0u;
+                    prev_cpu[i * 4 + 3] = 255u;
+                    float fx = (float)x / (float)(W > 1 ? W - 1 : 1);
+                    float r = 0.30f + 0.55f * fx;
+                    float g = 0.40f + 0.45f * fy;
+                    float b = 0.35f + 0.40f * (0.5f * (fx + fy));
+                    curr_cpu[i * 4 + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+                    curr_cpu[i * 4 + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+                    curr_cpu[i * 4 + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+                    curr_cpu[i * 4 + 3] = 255u;
+                    mv_cpu[i * 2 + 0] = 2.75f;
+                    mv_cpu[i * 2 + 1] = -1.50f;
+                }
+            }
+            [tex_prev replaceRegion:region mipmapLevel:0 withBytes:prev_cpu bytesPerRow:W * 4];
+            [tex_curr replaceRegion:region mipmapLevel:0 withBytes:curr_cpu bytesPerRow:W * 4];
+            [tex_mv replaceRegion:region mipmapLevel:0 withBytes:mv_cpu bytesPerRow:W * 2 * sizeof(float)];
+
+            MetalMfgConfig ccfg = {
+                .width = W,
+                .height = H,
+                .multiplier = 10,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+                .mode = METAL_MFG_MODE_EXTRAPOLATE,
+            };
+            MetalMfgContext *cctx = metal_mfg_create((__bridge void *)device, &ccfg);
+            if (!cctx) {
+                fprintf(stderr, "Failed to create scene-cut context\n");
+                return 5;
+            }
+            double cut_best_ms = 1e9;
+            bool cut_ok = true;
+            for (int rep = 0; rep < 6; ++rep) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(cctx, (__bridge void *)cb, &inputs, out_ptrs, 9)) {
+                    cut_ok = false;
+                    break;
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (rep > 0) {
+                    double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    if (ms > 0.0 && ms < cut_best_ms) cut_best_ms = ms;
+                }
+            }
+            MetalMfgStats cstats;
+            double cut_wait_ms = 0.0;
+            do {
+                metal_mfg_get_stats(cctx, &cstats);
+                if (cstats.scene_cuts_detected >= 6u) break;
+                usleep(1000);
+                cut_wait_ms += 1.0;
+            } while (cut_wait_ms < 500.0);
+            double cut_min_psnr = 999.0;
+            if (cut_ok) {
+                for (uint32_t i = 0; i < 9; ++i) {
+                    [outs[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                    double psnr = compute_psnr_margin(out_cpu, curr_cpu, W, H, 0u);
+                    if (psnr < cut_min_psnr) cut_min_psnr = psnr;
+                }
+            }
+            printf("\nScene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=%llu | "
+                   "bypass burst_gpu=%.3f ms | all 9 frames match color_curr min_PSNR=%.2f dB\n",
+                   (unsigned long long)cstats.scene_cuts_detected, cut_best_ms, cut_min_psnr);
+            printf("Scene-cut guard false triggers across x2..x10 table bursts: %llu\n",
+                   (unsigned long long)table_false_cuts);
+            metal_mfg_destroy(cctx);
+            if (!cut_ok || cstats.scene_cuts_detected < 6u || cut_min_psnr < 55.0) {
+                fprintf(stderr, "FAIL: scene-cut guard benchmark check failed\n");
+                return 6;
+            }
+        }
 
         free(prev_cpu);
         free(curr_cpu);

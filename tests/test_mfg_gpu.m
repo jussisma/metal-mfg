@@ -254,6 +254,76 @@ static void render_accel_scene(
     }
 }
 
+// v0.9 scene-cut guard test scenes: completely unrelated frames (high-contrast
+// checkerboard vs smooth multi-channel gradient) whose warped and unwarped
+// photometric residuals are both far above the 0.28 cut threshold.
+static void render_cut_scene_prev(uint8_t *rgba, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = ((size_t)y * w + x) * 4;
+            bool white = (((x / 32u) ^ (y / 32u)) & 1u) != 0u;
+            uint8_t v = white ? 255u : 0u;
+            rgba[idx + 0] = v;
+            rgba[idx + 1] = white ? 0u : 255u;
+            rgba[idx + 2] = white ? 255u : 0u;
+            rgba[idx + 3] = 255u;
+        }
+    }
+}
+
+static void render_cut_scene_curr(uint8_t *rgba, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0; y < h; ++y) {
+        float fy = (float)y / (float)(h > 1 ? h - 1 : 1);
+        for (uint32_t x = 0; x < w; ++x) {
+            float fx = (float)x / (float)(w > 1 ? w - 1 : 1);
+            size_t idx = ((size_t)y * w + x) * 4;
+            float r = 0.30f + 0.55f * fx;
+            float g = 0.40f + 0.45f * fy;
+            float b = 0.35f + 0.40f * (0.5f * (fx + fy));
+            rgba[idx + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx + 3] = 255u;
+        }
+    }
+}
+
+// Fast 60 px/frame panning textured background with exact analytic MVs: used to
+// verify the scene-cut guard does NOT false-trigger on normal fast motion.
+#define FAST_PAN_X 60.0f
+#define FAST_PAN_Y 10.0f
+
+static void render_fast_pan_scene(
+    uint8_t *rgba,
+    float *depth,
+    float *mv_rg,
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = (size_t)y * w + x;
+            float bx = (float)x - t * FAST_PAN_X;
+            float by = (float)y - t * FAST_PAN_Y;
+            float wave = 0.5f + 0.5f * sinf(bx * 0.045f) * cosf(by * 0.041f);
+            float fine = 0.5f + 0.5f * sinf((bx + by) * 0.027f);
+            float r = 0.12f + 0.42f * wave;
+            float g = 0.18f + 0.46f * (0.5f + 0.5f * sinf(by * 0.031f));
+            float b = 0.30f + 0.38f * fine;
+            rgba[idx * 4 + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx * 4 + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx * 4 + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx * 4 + 3] = 255u;
+            if (depth) depth[idx] = 0.5f;
+            if (mv_rg) {
+                mv_rg[idx * 2 + 0] = -FAST_PAN_X / (float)w;
+                mv_rg[idx * 2 + 1] = -FAST_PAN_Y / (float)h;
+            }
+        }
+    }
+}
+
 static double compute_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h);
 
 typedef void (*MfgSceneFn)(uint8_t *, float *, float *, uint32_t, uint32_t, float);
@@ -1192,6 +1262,14 @@ int main(void) {
                 fprintf(stderr, "FAIL: orbit burst encode failed\n");
                 return 55;
             }
+            // v0.9: valid 30 px/frame orbit motion must not false-trigger the guard.
+            usleep(1000);
+            MetalMfgStats orbit_cut_stats;
+            metal_mfg_get_stats(ctx, &orbit_cut_stats);
+            if (orbit_cut_stats.scene_cuts_detected != 0u) {
+                fprintf(stderr, "FAIL: scene-cut guard false-triggered on 30 px/frame orbit\n");
+                return 95;
+            }
             const uint32_t cs[2] = {0u, 2u}; // t = 0.25 and t = 0.75
             for (int k = 0; k < 2; ++k) {
                 uint32_t i = cs[k];
@@ -1600,6 +1678,11 @@ int main(void) {
                             mult, avg_psnr, best_gpu_ms);
                     return 67;
                 }
+                if (mult == 4 && avg_psnr < 38.8) {
+                    fprintf(stderr, "FAIL: v0.9 depth-gated bicubic did not recover x4 extrap PSNR (%.2f < 38.8 dB)\n",
+                            avg_psnr);
+                    return 82;
+                }
             }
         }
 
@@ -1877,6 +1960,235 @@ int main(void) {
             free(wh_out);
             free(wh_depth);
             free(wh_mv);
+        }
+
+        // ---- v0.9: GPU scene-cut / camera-teleport guard ----
+        {
+            uint8_t *cut_prev = malloc((size_t)W * H * 4);
+            uint8_t *cut_curr = malloc((size_t)W * H * 4);
+            uint8_t *cut_out = malloc((size_t)W * H * 4);
+            float *cut_depth = malloc((size_t)W * H * sizeof(float));
+            float *cut_mv = malloc((size_t)W * H * 2 * sizeof(float));
+            if (!cut_prev || !cut_curr || !cut_out || !cut_depth || !cut_mv) {
+                fprintf(stderr, "FAIL: scene-cut test allocation failed\n");
+                return 83;
+            }
+            render_cut_scene_prev(cut_prev, W, H);
+            render_cut_scene_curr(cut_curr, W, H);
+            for (size_t i = 0; i < (size_t)W * H; ++i) {
+                cut_depth[i] = 0.5f;
+                // Bogus giant normalized-UV motion vectors across the cut.
+                cut_mv[i * 2 + 0] = 2.75f;
+                cut_mv[i * 2 + 1] = -1.50f;
+            }
+            id<MTLTexture> cut_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> cut_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> cut_tex_depth = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> cut_tex_mv = [device newTextureWithDescriptor:mv_desc];
+            [cut_tex_prev replaceRegion:region mipmapLevel:0 withBytes:cut_prev bytesPerRow:W * 4];
+            [cut_tex_curr replaceRegion:region mipmapLevel:0 withBytes:cut_curr bytesPerRow:W * 4];
+            [cut_tex_depth replaceRegion:region mipmapLevel:0 withBytes:cut_depth bytesPerRow:W * sizeof(float)];
+            [cut_tex_mv replaceRegion:region mipmapLevel:0 withBytes:cut_mv bytesPerRow:W * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs cut_inputs = {
+                .color_prev = (__bridge void *)cut_tex_prev,
+                .color_curr = (__bridge void *)cut_tex_curr,
+                .depth_curr = (__bridge void *)cut_tex_depth,
+                .motion_vectors = (__bridge void *)cut_tex_mv,
+            };
+            const uint32_t cut_mults[2] = {4u, 10u};
+            const MetalMfgMode cut_modes[2] = {METAL_MFG_MODE_INTERPOLATE, METAL_MFG_MODE_EXTRAPOLATE};
+            const char *cut_mode_names[2] = {"INTERPOLATE", "EXTRAPOLATE"};
+            for (int ci = 0; ci < 2; ++ci) {
+                const uint32_t M = cut_mults[ci];
+                const uint32_t gen = M - 1u;
+                // Zero-initialized guard field => scene-cut protection ON by default.
+                MetalMfgConfig ccfg = {
+                    .width = W,
+                    .height = H,
+                    .multiplier = M,
+                    .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                    .mv_scale_x = 1.0f,
+                    .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                    .mode = cut_modes[ci],
+                };
+                MetalMfgContext *cctx = metal_mfg_create((__bridge void *)device, &ccfg);
+                if (!cctx) {
+                    fprintf(stderr, "FAIL: scene-cut context create failed\n");
+                    return 84;
+                }
+                id<MTLTexture> couts[9];
+                void *cout_ptrs[9];
+                for (uint32_t i = 0; i < gen; ++i) {
+                    couts[i] = [device newTextureWithDescriptor:rgba_desc];
+                    cout_ptrs[i] = (__bridge void *)couts[i];
+                }
+                id<MTLCommandBuffer> ccb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(cctx, (__bridge void *)ccb, &cut_inputs, cout_ptrs, gen)) {
+                    fprintf(stderr, "FAIL: scene-cut burst encode failed\n");
+                    return 85;
+                }
+                [ccb commit];
+                [ccb waitUntilCompleted];
+                MetalMfgStats cs;
+                double wait_ms = 0.0;
+                do {
+                    metal_mfg_get_stats(cctx, &cs);
+                    if (cs.scene_cuts_detected >= 1u) break;
+                    usleep(1000);
+                    wait_ms += 1.0;
+                } while (wait_ms < 500.0);
+                if (cs.scene_cuts_detected < 1u) {
+                    fprintf(stderr, "FAIL: scene cut not detected for x%u %s (scene_cuts_detected=%llu)\n",
+                            M, cut_mode_names[ci], (unsigned long long)cs.scene_cuts_detected);
+                    return 86;
+                }
+                double cut_min_psnr = 999.0;
+                for (uint32_t i = 0; i < gen; ++i) {
+                    [couts[i] getBytes:cut_out bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                    double psnr = compute_psnr_margin(cut_out, cut_curr, W, H, 0u);
+                    if (psnr < cut_min_psnr) cut_min_psnr = psnr;
+                }
+                printf("  scene-cut guard x%u %s: scene_cuts_detected=%llu | all %u frames match color_curr (min_PSNR=%.2f dB)\n",
+                       M, cut_mode_names[ci], (unsigned long long)cs.scene_cuts_detected,
+                       gen, cut_min_psnr);
+                if (cut_min_psnr < 55.0) {
+                    fprintf(stderr, "FAIL: scene-cut bypass frames smeared for x%u %s (min_PSNR=%.2f dB)\n",
+                            M, cut_mode_names[ci], cut_min_psnr);
+                    return 87;
+                }
+                metal_mfg_destroy(cctx);
+            }
+
+            // Disabled guard must skip detection and produce smeared output.
+            {
+                MetalMfgConfig dcfg = {
+                    .width = W,
+                    .height = H,
+                    .multiplier = 4,
+                    .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                    .mv_scale_x = 1.0f,
+                    .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                    .mode = METAL_MFG_MODE_INTERPOLATE,
+                    .disable_scene_cut_guard = true,
+                };
+                MetalMfgContext *dctx = metal_mfg_create((__bridge void *)device, &dcfg);
+                if (!dctx) {
+                    fprintf(stderr, "FAIL: disabled scene-cut context create failed\n");
+                    return 88;
+                }
+                id<MTLTexture> douts[3];
+                void *dout_ptrs[3];
+                for (uint32_t i = 0; i < 3; ++i) {
+                    douts[i] = [device newTextureWithDescriptor:rgba_desc];
+                    dout_ptrs[i] = (__bridge void *)douts[i];
+                }
+                id<MTLCommandBuffer> dcb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(dctx, (__bridge void *)dcb, &cut_inputs, dout_ptrs, 3)) {
+                    fprintf(stderr, "FAIL: disabled scene-cut burst encode failed\n");
+                    return 89;
+                }
+                [dcb commit];
+                [dcb waitUntilCompleted];
+                usleep(5000);
+                MetalMfgStats ds;
+                metal_mfg_get_stats(dctx, &ds);
+                [douts[1] getBytes:cut_out bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                double smeared_psnr = compute_psnr_margin(cut_out, cut_curr, W, H, 0u);
+                printf("  scene-cut guard disabled (x4 INTERPOLATE): scene_cuts_detected=%llu | smeared frame PSNR=%.2f dB\n",
+                       (unsigned long long)ds.scene_cuts_detected, smeared_psnr);
+                if (ds.scene_cuts_detected != 0u) {
+                    fprintf(stderr, "FAIL: disabled scene-cut guard still reported a cut\n");
+                    return 90;
+                }
+                metal_mfg_destroy(dctx);
+            }
+
+            // Normal fast 60 px/frame pan with valid MVs must NOT false-trigger.
+            {
+                uint8_t *fp_prev = malloc((size_t)W * H * 4);
+                uint8_t *fp_curr = malloc((size_t)W * H * 4);
+                float *fp_depth = malloc((size_t)W * H * sizeof(float));
+                float *fp_mv = malloc((size_t)W * H * 2 * sizeof(float));
+                if (!fp_prev || !fp_curr || !fp_depth || !fp_mv) {
+                    fprintf(stderr, "FAIL: fast-pan test allocation failed\n");
+                    return 91;
+                }
+                render_fast_pan_scene(fp_prev, NULL, NULL, W, H, 0.0f);
+                render_fast_pan_scene(fp_curr, fp_depth, fp_mv, W, H, 1.0f);
+                id<MTLTexture> fp_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+                id<MTLTexture> fp_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+                id<MTLTexture> fp_tex_depth = [device newTextureWithDescriptor:depth_desc];
+                id<MTLTexture> fp_tex_mv = [device newTextureWithDescriptor:mv_desc];
+                [fp_tex_prev replaceRegion:region mipmapLevel:0 withBytes:fp_prev bytesPerRow:W * 4];
+                [fp_tex_curr replaceRegion:region mipmapLevel:0 withBytes:fp_curr bytesPerRow:W * 4];
+                [fp_tex_depth replaceRegion:region mipmapLevel:0 withBytes:fp_depth bytesPerRow:W * sizeof(float)];
+                [fp_tex_mv replaceRegion:region mipmapLevel:0 withBytes:fp_mv bytesPerRow:W * 2 * sizeof(float)];
+                MetalMfgFrameInputs fp_inputs = {
+                    .color_prev = (__bridge void *)fp_tex_prev,
+                    .color_curr = (__bridge void *)fp_tex_curr,
+                    .depth_curr = (__bridge void *)fp_tex_depth,
+                    .motion_vectors = (__bridge void *)fp_tex_mv,
+                };
+                const uint32_t fp_mults[2] = {4u, 10u};
+                const MetalMfgMode fp_modes[2] = {METAL_MFG_MODE_INTERPOLATE, METAL_MFG_MODE_EXTRAPOLATE};
+                const char *fp_mode_names[2] = {"INTERPOLATE", "EXTRAPOLATE"};
+                for (int fi = 0; fi < 2; ++fi) {
+                    const uint32_t M = fp_mults[fi];
+                    const uint32_t gen = M - 1u;
+                    MetalMfgConfig fcfg = {
+                        .width = W,
+                        .height = H,
+                        .multiplier = M,
+                        .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                        .mv_scale_x = 1.0f,
+                        .mv_scale_y = 1.0f,
+                        .reversed_z = true,
+                        .mode = fp_modes[fi],
+                    };
+                    MetalMfgContext *fctx = metal_mfg_create((__bridge void *)device, &fcfg);
+                    if (!fctx) {
+                        fprintf(stderr, "FAIL: fast-pan context create failed\n");
+                        return 92;
+                    }
+                    id<MTLTexture> fouts[9];
+                    void *fout_ptrs[9];
+                    for (uint32_t i = 0; i < gen; ++i) {
+                        fouts[i] = [device newTextureWithDescriptor:rgba_desc];
+                        fout_ptrs[i] = (__bridge void *)fouts[i];
+                    }
+                    id<MTLCommandBuffer> fcb = [queue commandBuffer];
+                    if (!metal_mfg_encode_burst(fctx, (__bridge void *)fcb, &fp_inputs, fout_ptrs, gen)) {
+                        fprintf(stderr, "FAIL: fast-pan burst encode failed\n");
+                        return 93;
+                    }
+                    [fcb commit];
+                    [fcb waitUntilCompleted];
+                    usleep(5000);
+                    MetalMfgStats fs;
+                    metal_mfg_get_stats(fctx, &fs);
+                    printf("  scene-cut guard false-positive check (60 px/frame pan, x%u %s): scene_cuts_detected=%llu\n",
+                           M, fp_mode_names[fi], (unsigned long long)fs.scene_cuts_detected);
+                    if (fs.scene_cuts_detected != 0u) {
+                        fprintf(stderr, "FAIL: scene-cut guard false-triggered on valid 60 px/frame pan (x%u %s)\n",
+                                M, fp_mode_names[fi]);
+                        return 94;
+                    }
+                    metal_mfg_destroy(fctx);
+                }
+                free(fp_prev);
+                free(fp_curr);
+                free(fp_depth);
+                free(fp_mv);
+            }
+
+            free(cut_prev);
+            free(cut_curr);
+            free(cut_out);
+            free(cut_depth);
+            free(cut_mv);
         }
 
         free(prev_cpu);

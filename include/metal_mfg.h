@@ -23,9 +23,9 @@ typedef enum MetalMfgMode {
 
 // Version of the public ABI/implementation shipped in this header.
 #define METAL_MFG_VERSION_MAJOR 0
-#define METAL_MFG_VERSION_MINOR 8
+#define METAL_MFG_VERSION_MINOR 9
 #define METAL_MFG_VERSION_PATCH 0
-#define METAL_MFG_VERSION_STRING "0.8.0"
+#define METAL_MFG_VERSION_STRING "0.9.0"
 #define METAL_MFG_MAX_MULTIPLIER 10
 
 // Default anti-ghosting strictness applied when ghosting_strictness <= 0.
@@ -53,6 +53,9 @@ typedef struct MetalMfgConfig {
     // Synthesis mode: 0 = classic interpolation, 1 = v0.7 zero-holdback forward extrapolation.
     // Zero-initialized structs preserve v0.6 interpolation behaviour.
     MetalMfgMode mode;
+    // v0.9: automatic GPU scene-cut / camera-teleport guard is ON by default so
+    // zero-initialized configs get protection automatically. Set true to disable.
+    bool disable_scene_cut_guard;
 } MetalMfgConfig;
 
 typedef struct MetalMfgFrameInputs {
@@ -77,6 +80,9 @@ typedef struct MetalMfgStats {
     float mv_scale_y;                // currently locked scale_y (raw MV -> UV delta)
     double last_calibration_ms;      // GPU time of the most recent probe dispatch
     float mv_calib_error[8];         // mean photometric error per candidate (see docs)
+
+    // v0.9 scene-cut guard diagnostics (updated asynchronously on command buffer completion).
+    uint64_t scene_cuts_detected;
 } MetalMfgStats;
 
 // Create/destroy context bound to an existing id<MTLDevice>.

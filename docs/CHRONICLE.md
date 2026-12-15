@@ -508,3 +508,127 @@ Holdback is theoretical real-frame latency at 30 FPS real input (interpolate) or
 14. **Bicubic clarity has a measured cost.** 5-tap Catmull-Rom sharpens
     textures but adds ~0.2 ms at `x6`; keep the strict 0.8 ms guard by default
     and opt into `1.8 ms` only when `MFG_SHARED_GPU=1` is set.
+
+
+---
+
+## v0.9.0 — GPU Scene-Cut Guard, Depth-Gated Bicubic & Adaptive High-Alpha Damping
+
+**Date:** 2026-12-15
+
+### What changed
+1. **Depth-edge-gated bicubic + sub-pixel fast path** (see
+   [ADR-006](ADR/ADR-006-gpu-scene-cut-guard-and-depth-gated-bicubic.md)):
+   - Version bumped `0.8.0` → **`0.9.0`** (`METAL_MFG_VERSION_MINOR 9`).
+   - `mfg_extrapolate_frame` now uses `mfg_sample_bicubic5` only for smooth
+     interior pixels (`!hole_disoccluded && depth_edge < 0.05f &&
+     mv_div_px < 1.5f`) with non-trivial fractional texel offset
+     (`max(|frac_px|) > 0.06f`); all other pixels take a fast 1-tap bilinear
+     sample. `mfg_sample_bicubic5` and the mirrored-blur OOB filter use
+     `half3`/`half` intermediates to lower register pressure.
+   - The 2nd-order velocity correction is skipped on silhouettes/holes so
+     previous-frame MV sampling cannot corrupt edges under constant velocity.
+2. **Automatic GPU scene-cut / camera-teleport guard:**
+   - New single-threadgroup (`32×18 = 576` threads) MSL 3.2 kernel
+     `mfg_scene_cut_probe` computes warped and unwarped photometric residuals
+     via a threadgroup-memory reduction into a 16-byte `MfgCutState` buffer
+     (`0.021 ms` best-of-50 isolated at 1080p).
+   - `mfg_interpolate_frame` and `mfg_extrapolate_frame` bind
+     `constant MfgCutState *cut_state [[buffer(1)]]`; when `is_cut != 0` they
+     immediately output crisp `color_curr` with zero CPU readback stall.
+   - Added `MetalMfgConfig.disable_scene_cut_guard` (default `false`, so
+     zero-initialized configs get protection automatically) and
+     `MetalMfgStats.scene_cuts_detected` (updated asynchronously in a command
+     buffer completion handler).
+   - Cut requires BOTH warped residual `> 0.28f` AND unwarped residual
+     `> 0.28f`, preventing false triggers on fast valid-MV motion.
+3. **Adaptive confidence damping for high-alpha silhouettes:**
+   - Non-hole edge pixels (`mv_div_px > 4.0f`) at `alpha > 0.5f` damp
+     extrapolation with `alpha_eff = mix(alpha, alpha * 0.85f, edge_conf)`
+     where `edge_conf = smoothstep(4.0, 48.0, mv_div_px)`, then clamp to the
+     3×3 `color_curr` neighbourhood gamut.
+4. **Expanded tests, benchmark and docs:**
+   - `tests/test_mfg_gpu.m`: scene-cut guard for `x4 INTERPOLATE` and `x10
+     EXTRAPOLATE` (all frames match `color_curr` at `99.00 dB`), disabled-guard
+     control (`12.64 dB` smeared), fast `60 px/frame` pan false-positive check
+     (`0` cuts), and an `x4` extrap interior PSNR floor (`>= 38.8 dB`).
+   - `tools/mfg_bench.m`: scene-cut guard sanity block + table false-trigger
+     counter.
+   - Wrote `docs/ADR/ADR-006-gpu-scene-cut-guard-and-depth-gated-bicubic.md`.
+
+### Measurements (`make clean && MFG_SHARED_GPU=1 make test && make bench`, Apple M4 Max, 1080p, universal `x86_64 arm64`)
+
+```
+metal-mfg 0.9.0 | GPU: Apple M4 Max
+  MFG_SHARED_GPU=1: relaxing x6 burst guard from 0.8 ms to 1.8 ms
+  x2 (1 gen frames @ 1080p): burst_gpu=0.457 ms (0.457 ms/gen-frame) | avg_PSNR=37.09 dB, min_PSNR=37.09 dB | avg_SSIM=0.9976, min_SSIM=0.9976
+  x3 (2 gen frames @ 1080p): burst_gpu=0.602 ms (0.301 ms/gen-frame) | avg_PSNR=38.43 dB, min_PSNR=37.16 dB | avg_SSIM=0.9978, min_SSIM=0.9970
+  x4 (3 gen frames @ 1080p): burst_gpu=0.747 ms (0.249 ms/gen-frame) | avg_PSNR=39.21 dB, min_PSNR=37.09 dB | avg_SSIM=0.9967, min_SSIM=0.9954
+  x6 (5 gen frames @ 1080p): burst_gpu=1.037 ms (0.207 ms/gen-frame) | avg_PSNR=39.97 dB, min_PSNR=37.09 dB | avg_SSIM=0.9979, min_SSIM=0.9970
+  optical-flow fallback x2 (mv=NULL, depth=NULL @ 1080p): burst_gpu=0.757 ms | avg_PSNR=40.03 dB (repeat=26.72 dB), min_PSNR=40.03 dB | avg_SSIM=0.9969
+  optical-flow fallback x4 (mv=NULL, depth=NULL @ 1080p): burst_gpu=1.093 ms | avg_PSNR=42.09 dB (repeat=29.85 dB), min_PSNR=40.03 dB | avg_SSIM=0.9968
+  hybrid MTLFX x2 (1 gen frames @ 1080p): burst_gpu=2.592 ms | avg_PSNR=48.70 dB, min_PSNR=48.70 dB | avg_SSIM=0.9995 | active_backend=HYBRID_MTLFX
+  hybrid MTLFX x4 (3 gen frames @ 1080p): burst_gpu=2.876 ms | avg_PSNR=43.48 dB, min_PSNR=39.42 dB | avg_SSIM=0.9972 | active_backend=HYBRID_MTLFX
+    hybrid x4 per-frame: t=0.25 PSNR=39.42 SSIM=0.9951 | t=0.50 PSNR=48.70 SSIM=0.9995 | t=0.75 PSNR=42.32 SSIM=0.9970
+    hybrid x4 hierarchical t=0.25/0.75 vs full-displacement (same shader): avg_PSNR 40.28 -> 40.87 dB (+0.59), avg_SSIM 0.9962 -> 0.9961 (-0.0002)
+    hybrid x4 hierarchical t=0.25/0.75 vs v0.5 full-displacement: avg_PSNR 38.60 -> 40.87 dB | min_PSNR 38.30 -> 39.42 dB | avg_SSIM 0.9964 -> 0.9961
+  mv auto-calib: uncalibrated x4 avg_PSNR=15.48 dB -> locked sx=-0.00052083336 sy=0.00092592591 (probe 0.072 ms, err best=0.00259 vs next=0.06016) -> calibrated x4 avg_PSNR=39.21 dB, min=37.09 dB
+  mv auto-calib (auto_calibrate_mv=1, first encode): x4 avg_PSNR=39.21 dB, locked sx=-0.00052083336 sy=0.00092592591, probes=1
+  static-frame auto-calib guard: static frame left mv_calibrated=false (no bogus scale), retry locked sx=-0.00052083336 sy=0.00092592591 (probes=2)
+  anti-ghosting (60 px/frame, disocclusion mask=24263 px): ghost_pixels=0 (naive 50/50=21263) | vacated-region PSNR(t>=0.5)=108.13 dB (MSE 0.0000000, 0/20837 px differ; naive 10.07 dB, MSE 6399.7; t<0.5 hard=13.22 dB) | full avg_PSNR=31.43 dB
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.25: exposed_mask=4144 px | ghost_pixels=0 (naive=4144) | masked_PSNR=41.41 dB | full_PSNR=46.71 dB, SSIM=0.9972
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.75: exposed_mask=13018 px | ghost_pixels=0 (naive=13018) | masked_PSNR=46.92 dB | full_PSNR=55.25 dB, SSIM=0.9993
+  presenter headless: 6 frames ordered (5 interp + real), monotonic_violations=0, submit_cpu=0.031 ms, burst_gpu=0.189 ms
+  presenter stale skip: stale_drops=4, frames_presented=13, monotonic_violations=0
+  presenter x1 pass-through: 1 real frame, monotonic_violations=0
+  presenter x10 zero-holdback extrap: 1 real (t=0) + 9 extrap frames, monotonic_violations=0, burst_gpu=0.234 ms
+  x8 (7 gen frames @ 1080p): burst_gpu=1.340 ms (0.191 ms/gen-frame) | avg_PSNR=40.75 dB, min_PSNR=36.46 dB
+  x10 (9 gen frames @ 1080p): burst_gpu=1.457 ms (0.162 ms/gen-frame) | avg_PSNR=41.06 dB, min_PSNR=36.25 dB
+  zero-holdback extrap x4 (3 future frames @ 1080p): burst_gpu=0.706 ms (0.235 ms/frame) | interior_PSNR=38.86 dB (min 35.62 dB) | SSIM=0.9955 | holdback=0.0 ms
+  zero-holdback extrap x10 (9 future frames @ 1080p): burst_gpu=1.540 ms (0.171 ms/frame) | interior_PSNR=38.68 dB (min 34.33 dB) | SSIM=0.9959 | holdback=0.0 ms
+  accelerating-pan x10 extrap: 1st-order avg_PSNR=24.52 dB (SSIM=0.8130) -> 2nd-order avg_PSNR=25.66 dB (min 18.22 dB, SSIM=0.8561; supplied mv_prev=25.66 dB) | delta=+1.14 dB
+  wide-hole x10 extrap (60 px/frame, vacated strip mask=41904 px): foreground_stretch_leaks=0 (raw boundary=1636) | max_luma=116.9 | strip_PSNR=23.94 dB
+  scene-cut guard x4 INTERPOLATE: scene_cuts_detected=1 | all 3 frames match color_curr (min_PSNR=99.00 dB)
+  scene-cut guard x10 EXTRAPOLATE: scene_cuts_detected=1 | all 9 frames match color_curr (min_PSNR=99.00 dB)
+  scene-cut guard disabled (x4 INTERPOLATE): scene_cuts_detected=0 | smeared frame PSNR=12.64 dB
+  scene-cut guard false-positive check (60 px/frame pan, x4 INTERPOLATE): scene_cuts_detected=0
+  scene-cut guard false-positive check (60 px/frame pan, x10 EXTRAPOLATE): scene_cuts_detected=0
+ALL metal-mfg GPU TESTS PASSED!
+```
+
+```
+metal-mfg 0.9.0 benchmark | GPU: Apple M4 Max | 1920x1080 | best of 5 bursts
+Mode          Mult  Frames   Burst GPU ms     ms/frame  PSNR avg dB  PSNR min dB       SSIM     Holdback ms
+------------------------------------------------------------------------------------------------------
+INTERPOLATE      2x       1          0.458        0.458        37.09        37.09     0.9976           16.67
+INTERPOLATE      3x       2          0.607        0.304        38.43        37.16     0.9978           22.22
+INTERPOLATE      4x       3          0.760        0.253        39.21        37.09     0.9967           25.00
+INTERPOLATE      6x       5          1.052        0.210        39.97        37.09     0.9979           27.78
+INTERPOLATE      8x       7          1.345        0.192        40.75        36.46     0.9969           29.17
+INTERPOLATE     10x       9          1.202        0.134        41.06        36.25     0.9971           30.00
+EXTRAPOLATE      2x       1          0.407        0.407        38.79        38.79     0.9967            0.00
+EXTRAPOLATE      3x       2          0.569        0.285        38.92        36.49     0.9968            0.00
+EXTRAPOLATE      4x       3          0.804        0.268        38.86        35.62     0.9955            0.00
+EXTRAPOLATE      6x       5          0.935        0.187        39.51        35.04     0.9968            0.00
+EXTRAPOLATE      8x       7          1.116        0.159        38.83        34.50     0.9956            0.00
+EXTRAPOLATE     10x       9          1.341        0.149        38.68        34.33     0.9959            0.00
+Holdback is theoretical real-frame latency at 30 FPS real input (interpolate) or 0.0 ms (zero-holdback extrapolate).
+
+Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu=0.545 ms | all 9 frames match color_curr min_PSNR=99.00 dB
+Scene-cut guard false triggers across x2..x10 table bursts: 0
+```
+
+### Lessons
+15. **Pay for bicubic only where it helps.** Gating 5-tap Catmull-Rom to
+    smooth interior pixels with non-trivial sub-pixel offsets recovers `x4`
+    extrapolation from `38.15` to `38.86 dB` while cutting texture taps on
+    silhouettes, holes and near-integer offsets; `half3` intermediates keep
+    ALU occupancy up and `x10` extrapolation burst drops to `1.341 ms`.
+16. **Scene cuts are a ratio problem, not a threshold problem.** Requiring
+    both warped and unwarped residuals above `0.28` gives a wide margin over
+    fast valid-MV motion (`< 0.08`) and lets a single 576-thread threadgroup
+    gate both modes entirely on-GPU (`0.021 ms`) with zero CPU stall.
+17. **Damp silhouettes instead of letting them tear.** A modest
+    `alpha_eff = mix(alpha, alpha*0.85, edge_conf)` plus a 3×3 gamut clamp
+    keeps high-alpha silhouettes stable; skipping 2nd-order refinement across
+    depth/MV edges avoids corrupting constant-velocity boundaries.
