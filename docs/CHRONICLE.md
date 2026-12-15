@@ -390,3 +390,20 @@ lipo -info build/libmetal_mfg.dylib
     lets a host drop smoothly to `x2` (`t = 0.50` via native `MTLFXFrameInterpolator`)
     or `x3` (`t = 0.33, 0.67`) whenever real FPS approaches the display refresh rate
     — zero context recreation, zero stale intermediate drops.
+
+---
+
+## v0.7.0 — Up to `x10` Generation & Zero-Holdback Predictive Extrapolation
+
+**Date:** 2026-12-15
+
+### What changed
+1. Extended maximum multiplier from `x6` → **`x10`** (`2..10`, up to 9 synthesized frames per real frame) in both `MetalMfgContext` and `MetalMfgPresenter`.
+2. Added **`METAL_MFG_MODE_EXTRAPOLATE`** (`mfg_extrapolate_frame` MSL 3.2 kernel + `metal_mfg_encode_extrapolate_at` / `metal_mfg_encode_extrapolate_burst`): presents real frame `N` **immediately at `t = 0.0 ms` (0 ms holdback)** and extrapolates up to 9 future frames (`t = 1 + α`) with 2-step fixed-point MV lookup, depth-aware foreground-hole rejection, and mirrored-blur border guard (see [ADR-004](ADR/ADR-004-zero-holdback-extrapolation-and-x10.md)).
+
+### Measurements (`./build/test_mfg_gpu`, Apple M4 Max, 1080p, universal `x86_64 arm64`)
+- `x8` interp (7 frames): `2.078 ms` burst, `40.81 dB` avg PSNR (`min 36.47 dB`).
+- `x10` interp (9 frames): `1.486 ms` burst (`0.165 ms/frame`), `41.14 dB` avg PSNR (`min 36.25 dB`).
+- **`x4` zero-holdback extrapolation (3 future frames):** `0.794 ms` burst, **`39.05 dB`** interior PSNR, **`SSIM 0.9962`**, **`0.0 ms` holdback**.
+- **`x10` zero-holdback extrapolation (9 future frames):** `1.482 ms` burst (`0.165 ms/frame`), **`38.89 dB`** interior PSNR, **`SSIM 0.9963`**, **`0.0 ms` holdback**.
+- `presenter x10 zero-holdback extrap`: 1 real (`t = 0`) + 9 extrap frames, `0` monotonic violations, `0.679 ms` burst GPU.

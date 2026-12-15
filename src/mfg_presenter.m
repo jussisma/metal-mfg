@@ -12,8 +12,8 @@
 #include <unistd.h>
 
 #define MFG_PRESENTER_RING 3          // one slot per in-flight drawable
-#define MFG_PRESENTER_MAX_INTERP 5    // x6 -> 5 intermediate frames
-#define MFG_PRESENTER_ORDER_STRIDE 8u // multiplier <= 6
+#define MFG_PRESENTER_MAX_INTERP 9    // x10 -> 9 synthesized frames
+#define MFG_PRESENTER_ORDER_STRIDE 16u // multiplier <= 10
 
 enum {
     SLOT_FREE = 0,
@@ -171,8 +171,9 @@ MetalMfgPresenter *metal_mfg_presenter_create(
     if (!mtl_device || !mtl_queue || !cfg || cfg->width == 0 || cfg->height == 0) {
         return NULL;
     }
-    if (cfg->multiplier < 1 || cfg->multiplier > 6) {
-        fprintf(stderr, "[metal-mfg] presenter multiplier must be in 1..6 (got %u)\n", cfg->multiplier);
+    if (cfg->multiplier < 1 || cfg->multiplier > METAL_MFG_MAX_MULTIPLIER) {
+        fprintf(stderr, "[metal-mfg] presenter multiplier must be in 1..%u (got %u)\n",
+                (unsigned)METAL_MFG_MAX_MULTIPLIER, cfg->multiplier);
         return NULL;
     }
 
@@ -467,13 +468,18 @@ static void process_job(MetalMfgPresenter *p, PresenterJob *job) {
             return;
         }
 
-        // 2) Present strictly monotonically: interp[0..M-2] then real_curr (t=1.0).
+        // 2) Present strictly monotonically:
+        //    - INTERPOLATE: interp[0..M-2] then real_curr (t=1.0)
+        //    - EXTRAPOLATE (v0.7 zero-holdback): real_curr FIRST at t=0.0 ms, then extrap[0..M-2] (t=1+alpha)!
+        const bool is_extrap = (p->config.mode == METAL_MFG_MODE_EXTRAPOLATE);
         for (uint32_t idx = 0; idx < M; ++idx) {
             if (atomic_load(&job->cancelled) || atomic_load(&p->shutting_down)) {
                 break;
             }
             if (atomic_load(&p->latest_seq) > job->seq) {
-                uint64_t remaining = (idx < gen_count) ? (uint64_t)(gen_count - idx) : 0;
+                uint64_t remaining = is_extrap
+                    ? (uint64_t)(M - idx)
+                    : ((idx < gen_count) ? (uint64_t)(gen_count - idx) : 0);
                 add_stale_drops(p, remaining);
                 break;
             }
@@ -484,14 +490,18 @@ static void process_job(MetalMfgPresenter *p, PresenterJob *job) {
                     if (us > 0) usleep(us);
                 }
                 if (atomic_load(&p->latest_seq) > job->seq) {
-                    uint64_t remaining = (idx < gen_count) ? (uint64_t)(gen_count - idx) : 0;
+                    uint64_t remaining = is_extrap
+                        ? (uint64_t)(M - idx)
+                        : ((idx < gen_count) ? (uint64_t)(gen_count - idx) : 0);
                     add_stale_drops(p, remaining);
                     break;
                 }
             }
 
-            bool is_interp = (idx < gen_count);
-            id<MTLTexture> frame_tex = is_interp ? slot->interp[idx] : slot->curr;
+            bool is_interp = is_extrap ? (idx > 0) : (idx < gen_count);
+            id<MTLTexture> frame_tex = is_extrap
+                ? (idx == 0 ? slot->curr : slot->interp[idx - 1])
+                : (is_interp ? slot->interp[idx] : slot->curr);
 
             if (p->layer) {
                 if (!present_texture_real(p, job, slot, frame_tex)) {

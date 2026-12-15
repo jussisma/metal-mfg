@@ -726,3 +726,145 @@ kernel void mfg_interpolate_frame(
 
     out_color.write(float4(result_rgb, 1.0f), gid);
 }
+
+// ---------------------------------------------------------------------------
+// v0.7: Zero-holdback forward frame extrapolation at future offset alpha in (0, 1).
+//
+// Real frame N (color_curr) is presented IMMEDIATELY at t = 0 ms (0 ms holdback!),
+// and this kernel synthesizes up to 9 future frames (x2..x10) at t = 1 + alpha.
+//
+// Motion vector convention: mv = uv_prev - uv_curr (points curr -> prev).
+// A surface moves by -mv per real frame, so at future offset +alpha it moves by
+// -alpha * mv. Backward lookup from future pixel `uv` to `color_curr` is therefore:
+//   uv_curr = uv + alpha * mv
+// solved with 2-step fixed-point refinement, depth-aware foreground-hole rejection
+// (so moving foreground silhouettes never stretch into vacated background), and a
+// mirrored-repeat + soft directional blur border guard (zero 1-px edge streaks).
+// ---------------------------------------------------------------------------
+kernel void mfg_extrapolate_frame(
+    texture2d<float, access::sample> color_prev [[texture(0)]],
+    texture2d<float, access::sample> color_curr [[texture(1)]],
+    texture2d<float, access::sample> mv_field [[texture(2)]],
+    texture2d<float, access::write> out_color [[texture(3)]],
+    texture2d<float, access::sample> depth_tex [[texture(4)]],
+    texture2d<float, access::sample> depth_prev_tex [[texture(5)]],
+    constant MfgParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.width || gid.y >= p.height) return;
+
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler mir(coord::normalized, address::mirrored_repeat, filter::linear);
+
+    const float2 inv_size = float2(1.0f / float(p.width), 1.0f / float(p.height));
+    const float2 uv = (float2(gid) + 0.5f) * inv_size;
+    const float alpha = p.t;
+    const bool has_depth = (p.has_depth != 0u);
+    const bool reversed_z = (p.reversed_z != 0u);
+
+    // 2-step fixed-point backward lookup from future pixel `uv` into `color_curr`.
+    const float4 mv_s0 = mv_field.sample(lin, uv);
+    const float2 mv0 = mv_s0.xy * p.mv_gain;
+    const float2 uv_s0 = clamp(uv + alpha * mv0, float2(0.0f), float2(1.0f));
+    const float4 mv_s1 = mv_field.sample(lin, uv_s0);
+    const float2 mv1 = mv_s1.xy * p.mv_gain;
+    float4 mv_s2 = mv_s1;
+    if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) {
+        const float2 uv_s1 = clamp(uv + alpha * mv1, float2(0.0f), float2(1.0f));
+        mv_s2 = mv_field.sample(lin, uv_s1);
+    }
+    float2 mv = mv_s2.xy * p.mv_gain;
+    float2 uv_src = uv + alpha * mv;
+
+    // Detect newly vacated background holes behind moving foreground silhouettes:
+    // if our backward lookup landed on a closer foreground surface while the pixel
+    // itself sits on a motion/depth boundary (or `mv_s2` disagrees sharply with `mv_s0`),
+    // re-project using the farthest-depth (background) neighbor MV instead of stretching
+    // the foreground silhouette across the hole.
+    bool hole_disoccluded = false;
+    float d_here = 0.0f;
+    if (has_depth) {
+        d_here = depth_tex.sample(nea, uv).x;
+        const float2 uv_src_c = clamp(uv_src, float2(0.0f), float2(1.0f));
+        const float d_src = depth_tex.sample(nea, uv_src_c).x;
+        const float occ_thresh = max(0.005f, 0.035f * max(abs(d_here), abs(d_src)));
+        const bool src_is_much_closer = reversed_z ? (d_src > d_here + occ_thresh)
+                                                   : (d_src < d_here - occ_thresh);
+        const float2 mv_diff_px = (mv - mv0) * float2(float(p.width), float(p.height));
+        const float mv_jump_px = length(mv_diff_px);
+        if (src_is_much_closer && mv_jump_px > 2.0f) {
+            hole_disoccluded = true;
+            // Find farthest-depth background neighbor in a 5x5 cross to recover clean bg MV.
+            float best_bg_d = d_here;
+            float2 best_bg_mv = mv0;
+            const int2 offs[8] = {
+                int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
+                int2(-4, 0), int2(4, 0), int2(0, -4), int2(0, 4)
+            };
+            for (int i = 0; i < 8; ++i) {
+                const float2 nuv = clamp(uv + float2(offs[i]) * inv_size, float2(0.0f), float2(1.0f));
+                const float nd = depth_tex.sample(nea, nuv).x;
+                const bool farther = reversed_z ? (nd < best_bg_d) : (nd > best_bg_d);
+                if (farther) {
+                    best_bg_d = nd;
+                    best_bg_mv = mv_field.sample(nea, nuv).xy * p.mv_gain;
+                }
+            }
+            mv = best_bg_mv;
+            uv_src = uv + alpha * mv;
+        }
+    }
+
+    const bool oob = (uv_src.x < 0.0f || uv_src.x > 1.0f || uv_src.y < 0.0f || uv_src.y > 1.0f);
+    float3 rgb;
+
+    if (oob) {
+        // Zero-streak mirrored-repeat + OOB-distance-scaled soft directional blur.
+        const float oob_x = max(0.0f, max(-uv_src.x, uv_src.x - 1.0f));
+        const float oob_y = max(0.0f, max(-uv_src.y, uv_src.y - 1.0f));
+        const float oob_dist = max(oob_x, oob_y);
+        const float blur_px = clamp(1.5f + oob_dist * float(p.width) * 0.25f, 1.5f, 8.0f);
+        const float2 step = inv_size * blur_px;
+
+        float3 acc = color_curr.sample(mir, uv_src).rgb * 0.30f;
+        acc += color_curr.sample(mir, uv_src + float2(step.x, 0.0f)).rgb * 0.14f;
+        acc += color_curr.sample(mir, uv_src - float2(step.x, 0.0f)).rgb * 0.14f;
+        acc += color_curr.sample(mir, uv_src + float2(0.0f, step.y)).rgb * 0.14f;
+        acc += color_curr.sample(mir, uv_src - float2(0.0f, step.y)).rgb * 0.14f;
+        acc += color_curr.sample(mir, uv_src + float2(step.x, step.y) * 0.7f).rgb * 0.07f;
+        acc += color_curr.sample(mir, uv_src - float2(step.x, step.y) * 0.7f).rgb * 0.07f;
+        const float feather = 1.0f - saturate(oob_dist * 3.5f) * 0.10f;
+        rgb = acc * feather;
+    } else {
+        rgb = color_curr.sample(lin, uv_src).rgb;
+        if (hole_disoccluded) {
+            // Refine disoccluded hole with background-biased depth bilateral fill.
+            const float d_src = has_depth ? depth_tex.sample(nea, uv_src).x : 0.0f;
+            float3 filled = mfg_bilateral_fill(color_curr, depth_tex, uv_src, inv_size,
+                                               rgb, d_src, has_depth, true, reversed_z);
+            rgb = mix(rgb, filled, 0.75f);
+        } else if (p.has_depth_prev != 0u && has_depth) {
+            // Subtle temporal-consistency check against color_prev to clamp single-texel
+            // specular / silhouette spikes without introducing lag or ghosting.
+            const float2 uv_prev_chk = uv_src + mv;
+            if (uv_prev_chk.x >= 0.0f && uv_prev_chk.x <= 1.0f &&
+                uv_prev_chk.y >= 0.0f && uv_prev_chk.y <= 1.0f) {
+                const float dp = depth_prev_tex.sample(nea, uv_prev_chk).x;
+                const float dc = depth_tex.sample(nea, uv_src).x;
+                const float tol = max(0.004f, 0.03f * max(abs(dc), abs(dp)));
+                const bool consistent_depth = abs(dc - dp) <= tol;
+                if (consistent_depth) {
+                    const float3 c_prev = color_prev.sample(lin, uv_prev_chk).rgb;
+                    const float3 dcol = abs(rgb - c_prev);
+                    const float res = dot(dcol, float3(0.299f, 0.587f, 0.114f));
+                    // Tiny 12% temporal stabilization only on low-residual matching surfaces.
+                    const float stab = 0.12f * (1.0f - smoothstep(0.02f, 0.08f, res));
+                    rgb = mix(rgb, c_prev, stab);
+                }
+            }
+        }
+    }
+
+    out_color.write(float4(rgb, 1.0f), gid);
+}

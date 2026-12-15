@@ -1364,11 +1364,155 @@ int main(void) {
             printf("  presenter x1 pass-through: 1 real frame, monotonic_violations=0\n");
             metal_mfg_presenter_destroy(p1);
 
+            // v0.7: x10 Zero-Holdback Extrapolation presenter test (real FIRST + 9 extrap frames).
+            MetalMfgConfig ex_pcfg = pcfg;
+            ex_pcfg.multiplier = 10;
+            ex_pcfg.mode = METAL_MFG_MODE_EXTRAPOLATE;
+            MetalMfgPresenter *pex =
+                metal_mfg_presenter_create((__bridge void *)device, (__bridge void *)queue, NULL, &ex_pcfg);
+            if (!pex) {
+                fprintf(stderr, "FAIL: x10 extrapolate presenter create failed\n");
+                return 60;
+            }
+            if (!metal_mfg_presenter_submit(pex, &p_inputs, NULL, 0.02)) {
+                fprintf(stderr, "FAIL: x10 extrapolate presenter submit failed\n");
+                return 61;
+            }
+            wait_s = 0.0;
+            do {
+                metal_mfg_presenter_get_stats(pex, &st);
+                if (st.frames_presented >= 10) break;
+                usleep(500);
+                wait_s += 0.0005;
+            } while (wait_s < 1.0);
+            if (st.frames_presented != 10 || st.real_frames_presented != 1 ||
+                st.intermediates_presented != 9 || st.monotonic_violations != 0 ||
+                st.active_multiplier != 10) {
+                fprintf(stderr, "FAIL: x10 extrapolate presenter stats invalid (pres=%llu real=%llu inter=%llu viol=%llu)\n",
+                        (unsigned long long)st.frames_presented,
+                        (unsigned long long)st.real_frames_presented,
+                        (unsigned long long)st.intermediates_presented,
+                        (unsigned long long)st.monotonic_violations);
+                return 62;
+            }
+            printf("  presenter x10 zero-holdback extrap: 1 real (t=0) + 9 extrap frames, monotonic_violations=0, burst_gpu=%.3f ms\n",
+                   st.last_gpu_ms);
+            metal_mfg_presenter_destroy(pex);
+
             free(p_prev_cpu);
             free(p_curr_cpu);
             free(p_ui_cpu);
             free(p_depth_cpu);
             free(p_mv_cpu);
+        }
+
+        // ---- v0.7: x8 & x10 high-multiplier interpolation + x4 & x10 zero-holdback extrapolation @ 1080p ----
+        {
+            id<MTLTexture> hi_outs[9];
+            void *hi_ptrs[9];
+            for (int i = 0; i < 9; ++i) {
+                hi_outs[i] = [device newTextureWithDescriptor:rgba_desc];
+                hi_ptrs[i] = (__bridge void *)hi_outs[i];
+            }
+
+            // 1) x8 and x10 classic interpolation @ 1080p.
+            const uint32_t hi_mults[2] = { 8u, 10u };
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t mult = hi_mults[mi];
+                MetalMfgConfig hcfg = {
+                    .width = W, .height = H, .multiplier = mult,
+                    .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                    .mv_scale_x = 1.0f, .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                    .mode = METAL_MFG_MODE_INTERPOLATE,
+                };
+                MetalMfgContext *hctx = metal_mfg_create((__bridge void *)device, &hcfg);
+                if (!hctx) {
+                    fprintf(stderr, "FAIL: x%u context create failed\n", mult);
+                    return 63;
+                }
+                MfgBenchResult hr = mfg_bench_burst(hctx, queue, &inputs, mult,
+                                                    render_synthetic_frame, W, H,
+                                                    hi_ptrs, out_cpu, gt_cpu);
+                metal_mfg_destroy(hctx);
+                if (!hr.ok || hr.avg_psnr < 35.0 || hr.gpu_ms > 2.5) {
+                    fprintf(stderr, "FAIL: x%u interp failed (psnr=%.2f gpu=%.3f ms)\n",
+                            mult, hr.avg_psnr, hr.gpu_ms);
+                    return 64;
+                }
+                printf("  x%u (%u gen frames @ 1080p): burst_gpu=%.3f ms (%.3f ms/gen-frame) | avg_PSNR=%.2f dB, min_PSNR=%.2f dB\n",
+                       mult, mult - 1, hr.gpu_ms, hr.gpu_ms / (double)(mult - 1),
+                       hr.avg_psnr, hr.min_psnr);
+            }
+
+            // 2) x4 and x10 zero-holdback forward extrapolation @ 1080p against future ground truth t = 1 + alpha!
+            const uint32_t ex_mults[2] = { 4u, 10u };
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t mult = ex_mults[mi];
+                uint32_t gen = mult - 1u;
+                MetalMfgConfig ecfg = {
+                    .width = W, .height = H, .multiplier = mult,
+                    .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                    .mv_scale_x = 1.0f, .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                    .mode = METAL_MFG_MODE_EXTRAPOLATE,
+                };
+                MetalMfgContext *ectx = metal_mfg_create((__bridge void *)device, &ecfg);
+                if (!ectx) {
+                    fprintf(stderr, "FAIL: x%u extrapolate context create failed\n", mult);
+                    return 65;
+                }
+                // Warmup + best-of-5 timing.
+                double best_gpu_ms = 1e9;
+                for (int r = 0; r < 5; ++r) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    if (!metal_mfg_encode_burst(ectx, (__bridge void *)cb, &inputs, hi_ptrs, gen)) {
+                        fprintf(stderr, "FAIL: x%u extrapolate burst encode failed\n", mult);
+                        metal_mfg_destroy(ectx);
+                        return 66;
+                    }
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    if (ms > 0.0 && ms < best_gpu_ms) best_gpu_ms = ms;
+                }
+                // Compare each extrapolated frame against true future synthetic scene at t = 1.0 + alpha!
+                double psnr_sum = 0.0, min_psnr = 1e9, ssim_sum = 0.0;
+                for (uint32_t k = 0; k < gen; ++k) {
+                    float t_future = 1.0f + (float)(k + 1) / (float)mult;
+                    render_synthetic_frame(gt_cpu, NULL, NULL, W, H, t_future);
+                    [hi_outs[k] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                    // Evaluate interior (avoiding 48 px future-exposed screen border where scene wasn't in prev/curr)
+                    double mse = 0.0;
+                    size_t cnt = 0;
+                    for (uint32_t y = 48; y < H - 48; ++y) {
+                        for (uint32_t x = 48; x < W - 48; ++x) {
+                            size_t idx = ((size_t)y * W + x) * 4;
+                            for (int c = 0; c < 3; ++c) {
+                                double d = (double)out_cpu[idx + c] - (double)gt_cpu[idx + c];
+                                mse += d * d;
+                                cnt++;
+                            }
+                        }
+                    }
+                    mse /= (double)cnt;
+                    double psnr = (mse < 1e-9) ? 99.0 : 10.0 * log10((255.0 * 255.0) / mse);
+                    double ssim = compute_ssim(out_cpu, gt_cpu, W, H);
+                    psnr_sum += psnr;
+                    ssim_sum += ssim;
+                    if (psnr < min_psnr) min_psnr = psnr;
+                }
+                double avg_psnr = psnr_sum / (double)gen;
+                double avg_ssim = ssim_sum / (double)gen;
+                metal_mfg_destroy(ectx);
+                printf("  zero-holdback extrap x%u (%u future frames @ 1080p): burst_gpu=%.3f ms (%.3f ms/frame) | interior_PSNR=%.2f dB (min %.2f dB) | SSIM=%.4f | holdback=0.0 ms\n",
+                       mult, gen, best_gpu_ms, best_gpu_ms / (double)gen, avg_psnr, min_psnr, avg_ssim);
+                if (avg_psnr < 28.0 || best_gpu_ms > 2.5) {
+                    fprintf(stderr, "FAIL: x%u extrap quality/perf out of range (psnr=%.2f gpu=%.3f ms)\n",
+                            mult, avg_psnr, best_gpu_ms);
+                    return 67;
+                }
+            }
         }
 
         free(prev_cpu);

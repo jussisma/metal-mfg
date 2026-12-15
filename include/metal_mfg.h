@@ -16,11 +16,17 @@ typedef enum MetalMfgBackend {
     METAL_MFG_BACKEND_HYBRID_MTLFX = 1, // Uses MTLFXFrameInterpolator when available + compute fallback
 } MetalMfgBackend;
 
+typedef enum MetalMfgMode {
+    METAL_MFG_MODE_INTERPOLATE = 0, // Classic t in (0, 1) between prev and curr (+1 frame holdback)
+    METAL_MFG_MODE_EXTRAPOLATE = 1, // v0.7 zero-holdback forward prediction at t = 1 + alpha
+} MetalMfgMode;
+
 // Version of the public ABI/implementation shipped in this header.
 #define METAL_MFG_VERSION_MAJOR 0
-#define METAL_MFG_VERSION_MINOR 6
+#define METAL_MFG_VERSION_MINOR 7
 #define METAL_MFG_VERSION_PATCH 0
-#define METAL_MFG_VERSION_STRING "0.6.0"
+#define METAL_MFG_VERSION_STRING "0.7.0"
+#define METAL_MFG_MAX_MULTIPLIER 10
 
 // Default anti-ghosting strictness applied when ghosting_strictness <= 0.
 #define METAL_MFG_DEFAULT_GHOSTING_STRICTNESS 0.75f
@@ -30,7 +36,7 @@ typedef enum MetalMfgBackend {
 typedef struct MetalMfgConfig {
     uint32_t width;
     uint32_t height;
-    uint32_t multiplier;      // 2, 3, 4, 5, or 6 (generates multiplier - 1 intermediate frames)
+    uint32_t multiplier;      // 2..10 (generates up to multiplier - 1 synthesized frames)
     MetalMfgBackend backend;
     float mv_scale_x;         // Scale converting raw MV texture values to normalized UV delta
     float mv_scale_y;
@@ -44,6 +50,9 @@ typedef struct MetalMfgConfig {
     // consistency window, so more inconsistent pixels take the hard single-sample path.
     // Values <= 0 select METAL_MFG_DEFAULT_GHOSTING_STRICTNESS.
     float ghosting_strictness;
+    // Synthesis mode: 0 = classic interpolation, 1 = v0.7 zero-holdback forward extrapolation.
+    // Zero-initialized structs preserve v0.6 interpolation behaviour.
+    MetalMfgMode mode;
 } MetalMfgConfig;
 
 typedef struct MetalMfgFrameInputs {
@@ -86,6 +95,27 @@ bool metal_mfg_encode_at(
 // Encode all (multiplier - 1) intermediate frames for a burst:
 // out_textures must have length (multiplier - 1), corresponding to t = 1/M, 2/M, ..., (M-1)/M.
 bool metal_mfg_encode_burst(
+    MetalMfgContext *ctx,
+    void *mtl_command_buffer,
+    const MetalMfgFrameInputs *inputs,
+    void *const *out_textures,
+    uint32_t out_count
+);
+
+// v0.7: Zero-holdback forward extrapolation at future offset alpha in (0.0, 1.0)
+// beyond color_curr (so real frame N can be presented immediately at t=0 with zero
+// holdback latency, followed by extrapolated frames at +1/M, +2/M, ..., +(M-1)/M).
+bool metal_mfg_encode_extrapolate_at(
+    MetalMfgContext *ctx,
+    void *mtl_command_buffer,
+    const MetalMfgFrameInputs *inputs,
+    float alpha,
+    void *out_color
+);
+
+// v0.7: Encode an entire burst of out_count in [1 .. multiplier - 1] forward-extrapolated
+// frames at alpha = (i + 1) / (out_count + 1) in a single compute encoder.
+bool metal_mfg_encode_extrapolate_burst(
     MetalMfgContext *ctx,
     void *mtl_command_buffer,
     const MetalMfgFrameInputs *inputs,
