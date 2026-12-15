@@ -23,7 +23,7 @@ typedef struct MfgParams {
     float mv_scale_y;
     uint32_t has_depth;
     uint32_t reversed_z;
-    uint32_t _pad;
+    float mv_gain;
     float ghosting_strictness;
     float mv_divergence_px;
     float photometric_floor;
@@ -267,7 +267,7 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .mv_scale_y = ctx->config.mv_scale_y == 0.0f ? 1.0f : ctx->config.mv_scale_y,
         .has_depth = inputs->depth_curr != NULL ? 1u : 0u,
         .reversed_z = ctx->config.reversed_z ? 1u : 0u,
-        ._pad = 0u,
+        .mv_gain = 1.0f,
         .ghosting_strictness = strict,
         .mv_divergence_px = METAL_MFG_DEFAULT_MV_DIVERGENCE_PX,
         .photometric_floor = 0.0f,
@@ -400,20 +400,24 @@ static MfgParams make_interp_params(const MetalMfgContext *ctx, const MetalMfgFr
     return make_base_params(ctx, inputs, t);
 }
 
-static void encode_interp_dispatch(
+static void encode_interp_dispatch_ex(
     MetalMfgContext *ctx,
     id<MTLComputeCommandEncoder> enc,
     const MetalMfgFrameInputs *inputs,
+    id<MTLTexture> color_prev,
+    id<MTLTexture> color_curr,
     float t,
+    float mv_gain,
     id<MTLTexture> out_color
 ) {
     MfgParams params = make_interp_params(ctx, inputs, t);
+    params.mv_gain = mv_gain;
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
     id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
 
     [enc setComputePipelineState:ctx->pso_interpolate];
-    [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
-    [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
+    [enc setTexture:color_prev atIndex:0];
+    [enc setTexture:color_curr atIndex:1];
     [enc setTexture:ctx->mv_prepared atIndex:2];
     [enc setTexture:out_color atIndex:3];
     [enc setTexture:depth_tex atIndex:4];
@@ -422,6 +426,19 @@ static void encode_interp_dispatch(
     MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
     [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+static void encode_interp_dispatch(
+    MetalMfgContext *ctx,
+    id<MTLComputeCommandEncoder> enc,
+    const MetalMfgFrameInputs *inputs,
+    float t,
+    id<MTLTexture> out_color
+) {
+    encode_interp_dispatch_ex(ctx, enc, inputs,
+                              (__bridge id<MTLTexture>)inputs->color_prev,
+                              (__bridge id<MTLTexture>)inputs->color_curr,
+                              t, 1.0f, out_color);
 }
 
 static void encode_compute_frame(
@@ -518,6 +535,27 @@ bool metal_mfg_calibrate_mv(
         // Normalize to a mean per-sample photometric error in [0, 1.25].
         float inv_samples = 1.0f / (float)(grid_w * grid_h);
         for (int c = 0; c < 8; ++c) err[c] *= inv_samples;
+
+        ctx->stats.mv_calibration_probes += 1u;
+        ctx->stats.last_calibration_ms = gpu_ms;
+        for (int c = 0; c < 8; ++c) ctx->stats.mv_calib_error[c] = err[c];
+
+        // Static-frame guard: when every MV candidate produces essentially the same
+        // photometric error (zero motion / loading screen), the probe cannot
+        // discriminate the convention. Refuse to lock a bogus scale and leave the
+        // calibration flags unset so auto-calibration retries on real motion.
+        float min_err = err[0], max_err = err[0];
+        for (int c = 1; c < 8; ++c) {
+            if (err[c] < min_err) min_err = err[c];
+            if (err[c] > max_err) max_err = err[c];
+        }
+        if (max_err - min_err < 0.002f) {
+            ctx->mv_calibrated = false;
+            ctx->mv_calibration_attempted = false;
+            ctx->stats.mv_calibrated = false;
+            return false;
+        }
+
         int best = 0;
         for (int c = 1; c < 8; ++c) {
             if (err[c] < err[best]) best = c;
@@ -531,11 +569,8 @@ bool metal_mfg_calibrate_mv(
         ctx->mv_calibration_attempted = true;
 
         ctx->stats.mv_calibrated = true;
-        ctx->stats.mv_calibration_probes += 1u;
         ctx->stats.mv_scale_x = scale_x;
         ctx->stats.mv_scale_y = scale_y;
-        ctx->stats.last_calibration_ms = gpu_ms;
-        for (int c = 0; c < 8; ++c) ctx->stats.mv_calib_error[c] = err[c];
         if (out_scale_x) *out_scale_x = scale_x;
         if (out_scale_y) *out_scale_y = scale_y;
         return true;
@@ -556,7 +591,8 @@ static void maybe_auto_calibrate_mv(
     if (!inputs->motion_vectors) return;
     id<MTLCommandQueue> queue = cb.commandQueue;
     if (!queue) return;
-    ctx->mv_calibration_attempted = true; // probe at most once, even if it fails
+    // On success metal_mfg_calibrate_mv locks mv_calibrated/attempted. On a static
+    // frame it returns false with attempted=false so the next encode retries.
     metal_mfg_calibrate_mv(ctx, (__bridge void *)queue, inputs, NULL, NULL);
 }
 
@@ -778,20 +814,32 @@ bool metal_mfg_encode_burst(
                     encode_compute_frame(ctx, cb, inputs, 0.5f, c0);
                 }
             } else {
-                // x4: MTLFX for t=0.5 (frame index 1), compute synthesis for t=0.25 / 0.75.
+                // x4 hierarchical midpoint chaining:
+                //   1) mid = out_textures[1] (t = 0.50) via MetalFXFrameInterpolator
+                //   2) out_textures[0] (t = 0.25) = interp(color_prev, mid) at local 0.5, mv * 0.5
+                //   3) out_textures[2] (t = 0.75) = interp(mid, color_curr) at local 0.5, mv * 0.5
+                // Each half-step displaces by half the frame motion, halving the
+                // disocclusion band. ctx->mtlfx_scratch already has ShaderRead, so the
+                // caller's out_textures[1] needs no extra usage flags.
                 id<MTLTexture> c1 = (__bridge id<MTLTexture>)out_textures[1];
                 id<MTLTexture> c2 = (__bridge id<MTLTexture>)out_textures[2];
-                // Preparation + compute frames only if MetalFX actually initializes.
+                id<MTLTexture> color_prev = (__bridge id<MTLTexture>)inputs->color_prev;
                 id<MTLTexture> color_curr = (__bridge id<MTLTexture>)inputs->color_curr;
                 id<MTLTexture> depth_tex = (__bridge id<MTLTexture>)inputs->depth_curr;
                 id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
                 if (ensure_mtlfx(ctx, color_curr, depth_tex, mv_tex)) {
-                    encode_mv_preparation(ctx, cb, inputs, false);
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    encode_interp_dispatch(ctx, enc, inputs, 0.25f, c0);
-                    encode_interp_dispatch(ctx, enc, inputs, 0.75f, c2);
-                    [enc endEncoding];
+                    // Produce the midpoint first so the two half-step frames can read it
+                    // directly from the MetalFX scratch texture.
                     used_hybrid = encode_mtlfx_frame(ctx, cb, inputs, c1);
+                    if (used_hybrid) {
+                        encode_mv_preparation(ctx, cb, inputs, false);
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        encode_interp_dispatch_ex(ctx, enc, inputs, color_prev, ctx->mtlfx_scratch,
+                                                  0.5f, 0.5f, c0);
+                        encode_interp_dispatch_ex(ctx, enc, inputs, ctx->mtlfx_scratch, color_curr,
+                                                  0.5f, 0.5f, c2);
+                        [enc endEncoding];
+                    }
                 }
                 if (!used_hybrid) {
                     encode_mv_preparation(ctx, cb, inputs, false);

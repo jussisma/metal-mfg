@@ -127,6 +127,73 @@ static void render_silhouette_scene(
     }
 }
 
+// Stationary high-contrast foreground character over a 30 px/frame moving
+// background (orbit-camera style). Depth is identical in prev/curr because the
+// character does not move; only the background translates. Exercises the
+// two-frame depth_prev occlusion rejection at BOTH t=0.25 and t=0.75.
+#define ORBIT_BG_DX 30.0f
+
+static inline bool orbit_fg_mask(float x, float y, uint32_t w) {
+    float cx = 0.5f * (float)w;
+    float dx = x - cx;
+    // Head (circle) + torso (rounded capsule) + shoulders.
+    float hy = y - 310.0f;
+    bool head = (dx * dx + hy * hy) <= 92.0f * 92.0f;
+    float ty = y - 580.0f;
+    bool torso = (dx * dx / (132.0f * 132.0f) + ty * ty / (230.0f * 230.0f)) <= 1.0f;
+    float sy = y - 430.0f;
+    bool shoulders = (dx * dx / (188.0f * 188.0f) + sy * sy / (95.0f * 95.0f)) <= 1.0f;
+    return head || torso || shoulders;
+}
+
+static void render_orbit_scene(
+    uint8_t *rgba,
+    float *depth,
+    float *mv_rg,
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    float shift = t * ORBIT_BG_DX;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = (size_t)y * w + x;
+            bool fg = orbit_fg_mask((float)x + 0.5f, (float)y + 0.5f, w);
+            float r, g, b, d, mvx, mvy;
+            if (fg) {
+                // Bright warm character, subtle internal shading.
+                float u = ((float)x - 0.5f * (float)w) / 140.0f;
+                float v = ((float)y - 520.0f) / 260.0f;
+                r = 0.88f + 0.08f * sinf(u * 5.0f + v * 3.0f);
+                g = 0.78f + 0.07f * cosf(v * 5.0f);
+                b = 0.62f + 0.06f * sinf(u * 4.0f);
+                d = 0.92f; // reversed-Z: foreground character (closest)
+                mvx = 0.0f;
+                mvy = 0.0f;
+            } else {
+                float bx = (float)x - shift;
+                float by = (float)y;
+                float wave = 0.5f + 0.5f * sinf(bx * 0.030f) * cosf(by * 0.034f);
+                r = 0.08f + 0.20f * wave;
+                g = 0.16f + 0.30f * (0.5f + 0.5f * sinf(by * 0.021f + bx * 0.006f));
+                b = 0.30f + 0.35f * wave;
+                d = 0.10f; // reversed-Z: far background
+                mvx = -ORBIT_BG_DX / (float)w;
+                mvy = 0.0f;
+            }
+            rgba[idx * 4 + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx * 4 + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx * 4 + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx * 4 + 3] = 255;
+            if (depth) depth[idx] = d;
+            if (mv_rg) {
+                mv_rg[idx * 2 + 0] = mvx;
+                mv_rg[idx * 2 + 1] = mvy;
+            }
+        }
+    }
+}
+
 static double compute_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h);
 
 typedef void (*MfgSceneFn)(uint8_t *, float *, float *, uint32_t, uint32_t, float);
@@ -266,6 +333,8 @@ int main(void) {
         uint8_t *out_cpu = malloc((size_t)W * H * 4);
         float *depth_cpu = malloc((size_t)W * H * sizeof(float));
         float *mv_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+        double compute_x4_psnr[3] = {0};
+        double compute_x4_ssim[3] = {0};
 
         render_synthetic_frame(prev_cpu, NULL, NULL, W, H, 0.0f);
         render_synthetic_frame(curr_cpu, depth_cpu, mv_cpu, W, H, 1.0f);
@@ -364,6 +433,10 @@ int main(void) {
                 if (psnr < min_psnr) min_psnr = psnr;
                 avg_ssim += ssim;
                 if (ssim < min_ssim) min_ssim = ssim;
+                if (M == 4) {
+                    compute_x4_psnr[i] = psnr;
+                    compute_x4_ssim[i] = ssim;
+                }
             }
             avg_psnr /= (double)gen_count;
             avg_ssim /= (double)gen_count;
@@ -523,12 +596,15 @@ int main(void) {
                         if (ms < gpu_ms) gpu_ms = ms;
                     }
                     double avg_psnr = 0.0, min_psnr = 999.0, avg_ssim = 0.0;
+                    double frame_psnr[5] = {0}, frame_ssim[5] = {0};
                     for (uint32_t i = 0; i < gen_count; ++i) {
                         float t = (float)(i + 1) / (float)M;
                         render_synthetic_frame(gt_cpu, NULL, NULL, W, H, t);
                         [outs[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
                         double psnr = compute_psnr(out_cpu, gt_cpu, W, H);
                         double ssim = compute_ssim(out_cpu, gt_cpu, W, H);
+                        frame_psnr[i] = psnr;
+                        frame_ssim[i] = ssim;
                         avg_psnr += psnr;
                         avg_ssim += ssim;
                         if (psnr < min_psnr) min_psnr = psnr;
@@ -537,6 +613,32 @@ int main(void) {
                     avg_ssim /= (double)gen_count;
                     printf("  hybrid MTLFX x%u (%u gen frames @ 1080p): burst_gpu=%.3f ms | avg_PSNR=%.2f dB, min_PSNR=%.2f dB | avg_SSIM=%.4f | active_backend=HYBRID_MTLFX\n",
                            M, gen_count, gpu_ms, avg_psnr, min_psnr, avg_ssim);
+                    if (M == 4) {
+                        double early_psnr = 0.5 * (frame_psnr[0] + frame_psnr[2]);
+                        double base_psnr = 0.5 * (compute_x4_psnr[0] + compute_x4_psnr[2]);
+                        double early_ssim = 0.5 * (frame_ssim[0] + frame_ssim[2]);
+                        double base_ssim = 0.5 * (compute_x4_ssim[0] + compute_x4_ssim[2]);
+                        printf("    hybrid x4 per-frame: t=0.25 PSNR=%.2f SSIM=%.4f | t=0.50 PSNR=%.2f SSIM=%.4f | t=0.75 PSNR=%.2f SSIM=%.4f\n",
+                               frame_psnr[0], frame_ssim[0], frame_psnr[1], frame_ssim[1],
+                               frame_psnr[2], frame_ssim[2]);
+                        // v0.5 full-displacement hybrid x4 reference (measured on M4 Max):
+                        // t=0.25 38.30 dB / 0.99674, t=0.75 38.91 dB / 0.99602, avg 38.60 dB / 0.99638.
+                        printf("    hybrid x4 hierarchical t=0.25/0.75 vs full-displacement (same shader): avg_PSNR %.2f -> %.2f dB (%+.2f), avg_SSIM %.4f -> %.4f (%+.4f)\n",
+                               base_psnr, early_psnr, early_psnr - base_psnr,
+                               base_ssim, early_ssim, early_ssim - base_ssim);
+                        printf("    hybrid x4 hierarchical t=0.25/0.75 vs v0.5 full-displacement: avg_PSNR 38.60 -> %.2f dB | min_PSNR 38.30 -> %.2f dB | avg_SSIM 0.9964 -> %.4f\n",
+                               early_psnr,
+                               fmin(frame_psnr[0], frame_psnr[2]), early_ssim);
+                        if (!(early_psnr > base_psnr) ||
+                            !(fmin(frame_psnr[0], frame_psnr[2]) > 38.30) ||
+                            !(early_ssim > 0.9964)) {
+                            fprintf(stderr,
+                                    "FAIL: hierarchical x4 did not improve t=0.25/0.75 (PSNR %.2f vs %.2f, min %.2f, SSIM %.4f)\n",
+                                    early_psnr, base_psnr,
+                                    fmin(frame_psnr[0], frame_psnr[2]), early_ssim);
+                            return 45;
+                        }
+                    }
                     if (min_psnr < 30.0) {
                         fprintf(stderr, "FAIL: hybrid MTLFX x%u PSNR too low (%.2f dB)\n", M, min_psnr);
                         return 23;
@@ -687,6 +789,95 @@ int main(void) {
                    "locked sx=%.9g sy=%.9g, probes=%u\n",
                    autocal.avg_psnr, (double)cstats.mv_scale_x, (double)cstats.mv_scale_y,
                    cstats.mv_calibration_probes);
+
+            // ---- Static-frame auto-calibration guard ----
+            {
+                float *mv_zero_cpu = calloc((size_t)W * H * 2, sizeof(float));
+                id<MTLTexture> tex_mv_zero = [device newTextureWithDescriptor:mv_desc];
+                [tex_mv_zero replaceRegion:region
+                               mipmapLevel:0
+                                 withBytes:mv_zero_cpu
+                               bytesPerRow:W * 2 * sizeof(float)];
+                MetalMfgFrameInputs static_inputs = {
+                    .color_prev = (__bridge void *)tex_prev,
+                    .color_curr = (__bridge void *)tex_prev,
+                    .depth_curr = (__bridge void *)tex_depth,
+                    .motion_vectors = (__bridge void *)tex_mv_zero,
+                };
+
+                MetalMfgConfig gcfg = ccfg;
+                gcfg.auto_calibrate_mv = true;
+                ctx = metal_mfg_create((__bridge void *)device, &gcfg);
+                if (!ctx) {
+                    fprintf(stderr, "FAIL: static-guard context create failed\n");
+                    return 44;
+                }
+                // Frame 1: identical static frame, zero MVs -> all candidates tie.
+                id<MTLCommandBuffer> scb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(ctx, (__bridge void *)scb, &static_inputs, cout_ptrs, 3)) {
+                    fprintf(stderr, "FAIL: static-guard static burst encode failed\n");
+                    return 46;
+                }
+                [scb commit];
+                [scb waitUntilCompleted];
+                metal_mfg_get_stats(ctx, &cstats);
+                if (cstats.mv_calibrated || cstats.mv_scale_x != 1.0f || cstats.mv_scale_y != 1.0f) {
+                    fprintf(stderr,
+                            "FAIL: static frame locked a bogus MV scale (calibrated=%d sx=%.9g sy=%.9g)\n",
+                            (int)cstats.mv_calibrated, (double)cstats.mv_scale_x, (double)cstats.mv_scale_y);
+                    return 47;
+                }
+                uint32_t probes_static = cstats.mv_calibration_probes;
+                // Frame 2: real motion with inverted/pixel MVs -> must retry and lock.
+                id<MTLCommandBuffer> mcb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(ctx, (__bridge void *)mcb, &bad_inputs, cout_ptrs, 3)) {
+                    fprintf(stderr, "FAIL: static-guard moving burst encode failed\n");
+                    return 48;
+                }
+                [mcb commit];
+                [mcb waitUntilCompleted];
+                metal_mfg_get_stats(ctx, &cstats);
+                metal_mfg_destroy(ctx);
+                if (!cstats.mv_calibrated ||
+                    cstats.mv_scale_x != expect_sx || cstats.mv_scale_y != expect_sy ||
+                    cstats.mv_calibration_probes != probes_static + 1u) {
+                    fprintf(stderr,
+                            "FAIL: auto-calib did not retry after static frame (calibrated=%d sx=%.9g sy=%.9g probes=%u)\n",
+                            (int)cstats.mv_calibrated, (double)cstats.mv_scale_x,
+                            (double)cstats.mv_scale_y, cstats.mv_calibration_probes);
+                    return 49;
+                }
+                printf("  static-frame auto-calib guard: static frame left mv_calibrated=false "
+                       "(no bogus scale), retry locked sx=%.9g sy=%.9g (probes=%u)\n",
+                       (double)cstats.mv_scale_x, (double)cstats.mv_scale_y,
+                       cstats.mv_calibration_probes);
+
+                // Explicit calibration on the same static frame also refuses to lock.
+                MetalMfgConfig ecfg = ccfg;
+                ecfg.auto_calibrate_mv = false;
+                ctx = metal_mfg_create((__bridge void *)device, &ecfg);
+                if (!ctx) {
+                    fprintf(stderr, "FAIL: explicit static-guard context create failed\n");
+                    return 50;
+                }
+                float zsx = 123.0f, zsy = 456.0f;
+                if (metal_mfg_calibrate_mv(ctx, (__bridge void *)queue, &static_inputs, &zsx, &zsy)) {
+                    fprintf(stderr, "FAIL: explicit calibrate locked on a static frame\n");
+                    return 51;
+                }
+                metal_mfg_get_stats(ctx, &cstats);
+                if (cstats.mv_calibrated) {
+                    fprintf(stderr, "FAIL: explicit static probe set mv_calibrated\n");
+                    return 52;
+                }
+                if (!metal_mfg_calibrate_mv(ctx, (__bridge void *)queue, &bad_inputs, &zsx, &zsy) ||
+                    zsx != expect_sx || zsy != expect_sy) {
+                    fprintf(stderr, "FAIL: explicit retry after static frame failed\n");
+                    return 53;
+                }
+                metal_mfg_destroy(ctx);
+                free(mv_zero_cpu);
+            }
             free(mv_bad_cpu);
         }
 
@@ -853,6 +1044,147 @@ int main(void) {
             free(s_out);
             free(s_depth);
             free(s_mv);
+        }
+
+        // ---- Two-frame depth_prev orbiting-foreground test (t=0.25 & t=0.75) ----
+        {
+            uint8_t *o_prev = malloc((size_t)W * H * 4);
+            uint8_t *o_curr = malloc((size_t)W * H * 4);
+            uint8_t *o_gt = malloc((size_t)W * H * 4);
+            uint8_t *o_out = malloc((size_t)W * H * 4);
+            float *o_depth_prev = malloc((size_t)W * H * sizeof(float));
+            float *o_depth_curr = malloc((size_t)W * H * sizeof(float));
+            float *o_mv = malloc((size_t)W * H * 2 * sizeof(float));
+
+            render_orbit_scene(o_prev, o_depth_prev, NULL, W, H, 0.0f);
+            render_orbit_scene(o_curr, o_depth_curr, o_mv, W, H, 1.0f);
+
+            id<MTLTexture> o_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> o_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> o_tex_depth_prev = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> o_tex_depth_curr = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> o_tex_mv = [device newTextureWithDescriptor:mv_desc];
+            [o_tex_prev replaceRegion:region mipmapLevel:0 withBytes:o_prev bytesPerRow:W * 4];
+            [o_tex_curr replaceRegion:region mipmapLevel:0 withBytes:o_curr bytesPerRow:W * 4];
+            [o_tex_depth_prev replaceRegion:region mipmapLevel:0 withBytes:o_depth_prev bytesPerRow:W * sizeof(float)];
+            [o_tex_depth_curr replaceRegion:region mipmapLevel:0 withBytes:o_depth_curr bytesPerRow:W * sizeof(float)];
+            [o_tex_mv replaceRegion:region mipmapLevel:0 withBytes:o_mv bytesPerRow:W * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs o_inputs = {
+                .color_prev = (__bridge void *)o_tex_prev,
+                .color_curr = (__bridge void *)o_tex_curr,
+                .depth_curr = (__bridge void *)o_tex_depth_curr,
+                .motion_vectors = (__bridge void *)o_tex_mv,
+                .depth_prev = (__bridge void *)o_tex_depth_prev,
+            };
+            MetalMfgConfig ocfg = {
+                .width = W,
+                .height = H,
+                .multiplier = 4,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+            };
+            MetalMfgContext *ctx = metal_mfg_create((__bridge void *)device, &ocfg);
+            if (!ctx) {
+                fprintf(stderr, "FAIL: orbit depth_prev context create failed\n");
+                return 54;
+            }
+            id<MTLTexture> oouts[5];
+            void *oout_ptrs[5];
+            for (uint32_t i = 0; i < 3; ++i) {
+                oouts[i] = [device newTextureWithDescriptor:rgba_desc];
+                oout_ptrs[i] = (__bridge void *)oouts[i];
+            }
+            MfgBenchResult orr = mfg_bench_burst(ctx, queue, &o_inputs, 4,
+                                                 render_orbit_scene, W, H,
+                                                 oout_ptrs, o_out, o_gt);
+            if (!orr.ok) {
+                fprintf(stderr, "FAIL: orbit burst encode failed\n");
+                return 55;
+            }
+            const uint32_t cs[2] = {0u, 2u}; // t = 0.25 and t = 0.75
+            for (int k = 0; k < 2; ++k) {
+                uint32_t i = cs[k];
+                float t = (float)(i + 1) / 4.0f;
+                render_orbit_scene(o_gt, NULL, NULL, W, H, t);
+                [oouts[i] getBytes:o_out bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                uint64_t mask_px = 0, ghost_px = 0, naive_ghost_px = 0;
+                double mse = 0.0;
+                const double ghost_thresh = 24.0;
+                for (uint32_t y = 120; y < 900; ++y) {
+                    for (uint32_t x = 700; x < 1220; ++x) {
+                        float fx = (float)x + 0.5f;
+                        float fy = (float)y + 0.5f;
+                        if (orbit_fg_mask(fx, fy, W)) continue;
+                        // Exposed background: previous-frame correspondence lands on the
+                        // stationary foreground occluder (depth_prev closer than bg).
+                        float pxf = fx - t * ORBIT_BG_DX;
+                        uint32_t pxi = (uint32_t)floorf(pxf);
+                        if (pxi >= W) continue;
+                        size_t pidx = (size_t)y * W + pxi;
+                        if (!(o_depth_prev[pidx] > 0.5f)) continue;
+                        mask_px++;
+                        size_t idx = ((size_t)y * W + x) * 4;
+                        size_t pidx4 = pidx * 4;
+                        double max_diff = 0.0, se = 0.0, naive_max = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            double d = (double)o_out[idx + c] - (double)o_gt[idx + c];
+                            double ad = fabs(d);
+                            if (ad > max_diff) max_diff = ad;
+                            se += d * d;
+                            // Naive motion-compensated blend samples prev at uv_prev,
+                            // which lands on the stationary foreground occluder and
+                            // leaks it into the newly exposed background.
+                            double naive = 0.5 * ((double)o_prev[pidx4 + c] + (double)o_curr[idx + c]);
+                            double nd = fabs(naive - (double)o_gt[idx + c]);
+                            if (nd > naive_max) naive_max = nd;
+                        }
+                        mse += se;
+                        if (max_diff > ghost_thresh) ghost_px++;
+                        if (naive_max > ghost_thresh) naive_ghost_px++;
+                    }
+                }
+                double masked_psnr = 10.0 * log10((255.0 * 255.0) /
+                                                  fmax(mse / ((double)mask_px * 3.0), 1e-6));
+                double frame_psnr = compute_psnr(o_out, o_gt, W, H);
+                double frame_ssim = compute_ssim(o_out, o_gt, W, H);
+                printf("  orbit depth_prev (30 px/frame bg, stationary fg) t=%.2f: "
+                       "exposed_mask=%llu px | ghost_pixels=%llu (naive=%llu) | masked_PSNR=%.2f dB | full_PSNR=%.2f dB, SSIM=%.4f\n",
+                       (double)t, (unsigned long long)mask_px,
+                       (unsigned long long)ghost_px,
+                       (unsigned long long)naive_ghost_px,
+                       masked_psnr, frame_psnr, frame_ssim);
+                if (mask_px < 500) {
+                    fprintf(stderr, "FAIL: orbit exposed mask too small at t=%.2f (%llu px)\n",
+                            (double)t, (unsigned long long)mask_px);
+                    return 56;
+                }
+                if (ghost_px != 0) {
+                    fprintf(stderr, "FAIL: %llu ghost pixels at t=%.2f in exposed orbit region\n",
+                            (unsigned long long)ghost_px, (double)t);
+                    return 57;
+                }
+                if (naive_ghost_px < mask_px / 4) {
+                    fprintf(stderr, "FAIL: orbit ghost metric insensitive (naive=%llu/%llu)\n",
+                            (unsigned long long)naive_ghost_px, (unsigned long long)mask_px);
+                    return 58;
+                }
+                if (masked_psnr < 40.0) {
+                    fprintf(stderr, "FAIL: orbit exposed-region PSNR too low at t=%.2f (%.2f dB)\n",
+                            (double)t, masked_psnr);
+                    return 59;
+                }
+            }
+            metal_mfg_destroy(ctx);
+            free(o_prev);
+            free(o_curr);
+            free(o_gt);
+            free(o_out);
+            free(o_depth_prev);
+            free(o_depth_curr);
+            free(o_mv);
         }
 
         // ---- Headless presenter monotonic ordering / stale-drop unit check ----

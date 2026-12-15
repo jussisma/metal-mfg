@@ -9,7 +9,7 @@ struct MfgParams {
     float mv_scale_y;
     uint has_depth;
     uint reversed_z;
-    uint _pad;
+    float mv_gain;             // multiplier applied to the prepared MV field (0.5 for hierarchical x4)
     float ghosting_strictness; // [0, 1] anti-ghosting aggressiveness
     float mv_divergence_px;    // silhouette divergence threshold in pixels
     float photometric_floor;   // reserved (0 -> derived from ghosting_strictness)
@@ -383,19 +383,26 @@ kernel void mfg_prepare_mv(
         float max_rel_diff = 0.0f;
         float depth_scale = max(abs(center_d), 0.05f);
 
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (dx == 0 && dy == 0) continue;
-                float2 nuv = uv + float2(float(dx), float(dy)) * inv_size;
-                float d = depth_tex.sample(s, nuv).x;
-                float diff = abs(d - center_d);
-                max_rel_diff = max(max_rel_diff, diff / depth_scale);
+        // 5x5 cross/star: 3x3 neighbourhood + four +/-2 cardinal taps (12 samples).
+        // Thick silhouette edges (2-3 px wide in half-res depth) need the wider
+        // radius so background pixels inherit the closest occluder's motion vector
+        // instead of leaking background MVs into the foreground edge.
+        const int2 taps[12] = {
+            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1),
+            int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)
+        };
+        for (uint i = 0; i < 12u; ++i) {
+            float2 nuv = clamp(uv + float2(taps[i]) * inv_size,
+                               float2(0.0f), float2(1.0f));
+            float d = depth_tex.sample(s, nuv).x;
+            float diff = abs(d - center_d);
+            max_rel_diff = max(max_rel_diff, diff / depth_scale);
 
-                bool closer = (p.reversed_z != 0u) ? (d > best_d) : (d < best_d);
-                if (closer && diff > 0.002f) {
-                    best_d = d;
-                    best_mv = mv_tex.sample(s, nuv).xy;
-                }
+            bool closer = (p.reversed_z != 0u) ? (d > best_d) : (d < best_d);
+            if (closer && diff > 0.002f) {
+                best_d = d;
+                best_mv = mv_tex.sample(s, nuv).xy;
             }
         }
         depth_edge = saturate(smoothstep(0.015f, 0.12f, max_rel_diff));
@@ -474,6 +481,32 @@ static inline float3 mfg_bilateral_fill(
     return acc / wsum;
 }
 
+// TAA-style 3x3 neighbourhood colour gamut (min/max per channel) around a
+// warped source position. Used to reject phantom colours that fall outside the
+// local surface gamut at silhouettes and disocclusions.
+static inline void mfg_neighborhood_minmax(
+    texture2d<float, access::sample> tex,
+    float2 uv,
+    float2 inv_size,
+    float3 center,
+    thread float3 &nmin,
+    thread float3 &nmax
+) {
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    nmin = center;
+    nmax = center;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float2 tuv = clamp(uv + float2(float(dx), float(dy)) * inv_size,
+                               float2(0.0f), float2(1.0f));
+            float3 c = tex.sample(lin, tuv).rgb;
+            nmin = min(nmin, c);
+            nmax = max(nmax, c);
+        }
+    }
+}
+
 // Stage 2: Bidirectional motion-compensated frame synthesis at arbitrary t in (0, 1).
 //
 // Anti-ghosting model (v0.4):
@@ -512,12 +545,21 @@ kernel void mfg_interpolate_frame(
     float2 uv = (float2(gid) + 0.5f) * inv_size;
 
     // Motion vector convention: mv points from curr pixel -> prev pixel (uv_prev = uv_curr + mv).
+    // Two-step fixed-point refinement: re-index the MV field at the estimated
+    // current-frame surface position twice. Reduces warp error under curved and
+    // fast camera pans where the field varies across the correspondence interval.
     float4 mv_s0 = mv_field.sample(lin, uv);
-    float2 mv0 = mv_s0.xy;
-    float2 uv_curr_est = clamp(uv - (1.0f - p.t) * mv0, float2(0.0f), float2(1.0f));
-    float4 mv_s1 = mv_field.sample(lin, uv_curr_est);
-    float2 mv = mv_s1.xy;
-    float depth_edge = max(mv_s0.z, mv_s1.z);
+    float2 mv0 = mv_s0.xy * p.mv_gain;
+    float2 uv_curr_est0 = clamp(uv - (1.0f - p.t) * mv0, float2(0.0f), float2(1.0f));
+    float4 mv_s1 = mv_field.sample(lin, uv_curr_est0);
+    float2 mv1 = mv_s1.xy * p.mv_gain;
+    float4 mv_s2 = mv_s1;
+    if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) {
+        float2 uv_curr_est1 = clamp(uv - (1.0f - p.t) * mv1, float2(0.0f), float2(1.0f));
+        mv_s2 = mv_field.sample(lin, uv_curr_est1);
+    }
+    float2 mv = mv_s2.xy * p.mv_gain;
+    float depth_edge = max(mv_s0.z, max(mv_s1.z, mv_s2.z));
 
     float2 uv_prev = uv + p.t * mv;
     float2 uv_curr = uv - (1.0f - p.t) * mv;
@@ -537,7 +579,7 @@ kernel void mfg_interpolate_frame(
     //    moving differently inside one 3x3 window means we are on a silhouette,
     //    exactly where double-imaging is most visible.
     // ------------------------------------------------------------------
-    float mv_div_px = max(mv_s0.w, mv_s1.w);
+    float mv_div_px = max(mv_s0.w, max(mv_s1.w, mv_s2.w)) * p.mv_gain;
     float div_thresh = max(0.25f, p.mv_divergence_px);
     float mv_guard = smoothstep(div_thresh, div_thresh * 2.5f, mv_div_px);
 
@@ -663,6 +705,23 @@ kernel void mfg_interpolate_frame(
             }
             result_rgb = mix(result_rgb, filled, saturate(hole * 0.85f));
         }
+    }
+
+    // TAA-style 3x3 neighbourhood min/max colour clamping (only armed near
+    // silhouettes / disocclusions). The gamut is taken from the temporally closer
+    // / non-occluded source side so a phantom colour from the other surface cannot
+    // survive across the silhouette.
+    float clamp_gate = saturate(max(inconsistency * 2.0f, guard));
+    if (clamp_gate > 0.004f && soft < 0.999f) {
+        bool use_curr_nb = (w_curr >= 0.5f);
+        float3 nmin, nmax;
+        if (use_curr_nb) {
+            mfg_neighborhood_minmax(color_curr, uv_curr_c, inv_size, c_curr.rgb, nmin, nmax);
+        } else {
+            mfg_neighborhood_minmax(color_prev, uv_prev_c, inv_size, c_prev.rgb, nmin, nmax);
+        }
+        float3 clamped = clamp(result_rgb, nmin, nmax);
+        result_rgb = mix(result_rgb, clamped, clamp_gate);
     }
 
     out_color.write(float4(result_rgb, 1.0f), gid);

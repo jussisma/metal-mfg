@@ -18,9 +18,9 @@ typedef enum MetalMfgBackend {
 
 // Version of the public ABI/implementation shipped in this header.
 #define METAL_MFG_VERSION_MAJOR 0
-#define METAL_MFG_VERSION_MINOR 5
+#define METAL_MFG_VERSION_MINOR 6
 #define METAL_MFG_VERSION_PATCH 0
-#define METAL_MFG_VERSION_STRING "0.5.0"
+#define METAL_MFG_VERSION_STRING "0.6.0"
 
 // Default anti-ghosting strictness applied when ghosting_strictness <= 0.
 #define METAL_MFG_DEFAULT_GHOSTING_STRICTNESS 0.75f
@@ -98,7 +98,9 @@ bool metal_mfg_encode_burst(
 // color_curr(uv)|) over a strided sample grid. Candidates are (sign_x, sign_y) in {-1, +1}^2 crossed with
 // (normalized UV scale 1.0, pixel scale 1/W and 1/H). Blocks until the probe completes.
 // out_scale_x / out_scale_y (optional) receive the locked raw-MV -> UV-delta scales, so a
-// caller can feed them back into MetalMfgConfig. Returns false on invalid inputs.
+// caller can feed them back into MetalMfgConfig. Returns false on invalid inputs, or
+// when the frame is static (all 8 candidate errors within 0.002 of each other): in that
+// case no scale is locked and auto-calibration retries on the next frame with motion.
 bool metal_mfg_calibrate_mv(
     MetalMfgContext *ctx,
     void *mtl_queue,
