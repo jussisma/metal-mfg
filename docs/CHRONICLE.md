@@ -632,3 +632,153 @@ Scene-cut guard false triggers across x2..x10 table bursts: 0
     `alpha_eff = mix(alpha, alpha*0.85, edge_conf)` plus a 3×3 gamut clamp
     keeps high-alpha silhouettes stable; skipping 2nd-order refinement across
     depth/MV edges avoids corrupting constant-velocity boundaries.
+
+---
+
+## v1.0.0 — Ultra-Fast Concurrent Burst Engine, Tiled MV Prep & Zero-Accel Fast Path
+
+**Date:** 2026-12-15
+
+### What changed
+1. **Version bumped `0.9.0` → `1.0.0`** (`METAL_MFG_VERSION_MAJOR 1`, `MINOR 0`,
+   `PATCH 0`, string `"1.0.0"`). Public structs/functions remain compatible with
+   v0.7–v0.9 callers.
+2. **Threadgroup-tiled `mfg_prepare_mv`:**
+   - `16×16` threadgroups cooperatively load a `20×20` MV+depth SRAM tile
+     (`float2 tg_mv[20][20]` + `float tg_d[20][20]`, ~4.8 KB); the 16×16
+     interior is one cell per thread and the 144 apron cells are loaded by the
+     first 144 threads.
+   - Native-resolution inputs use integer `read(clamp(c))`; lower-resolution
+     MV/depth inputs (e.g. 720p feeding 1080p) map through
+     `clamp(floor(clamp(uv) * tex_size))` into the same tile with nearest
+     sampling. Verified with a constant-MV/depth 1920×1080 vs 960×540 input
+     check (`99.00 dB` both).
+   - Preserves the exact 12-tap 5×5 star closest-depth dilation and 8-tap 3×3
+     divergence; the star loop uses a precomputed depth reciprocal and both
+     tap loops are unrolled. Out-of-range threads only skip the final write and
+     always reach `threadgroup_barrier(mem_flags::mem_threadgroup)`.
+3. **Zero-allocation cut-state ring:**
+   - `metal_mfg_create` pre-allocates an 8-slot ring of shared 32-byte buffers
+     (`cut_buf_ring[8]`); `MfgCutState` lives at offset 0 and the v1.0 accel
+     flag at offset 16.
+   - Each encode resets only the selected 16-byte cut slot, advances the ring
+     index, and captures the slot in the completion handler. No per-burst
+     `newBufferWithLength:` allocation remains.
+4. **Single concurrent compute encoder burst:**
+   - Bursts open one `computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent`.
+     Optical-flow stages are encoded into the same encoder with texture
+     barriers between dependent stages; after MV preparation, a texture barrier
+     precedes the scene-cut probe and acceleration probe, and a combined
+     buffer+texture barrier precedes synthesis.
+   - Synthesis dispatches use full `dispatchThreadgroups:` 16×16 groups instead
+     of non-uniform `dispatchThreads:`.
+   - Added multi-output `mfg_interpolate_burst` and `mfg_extrapolate_burst`
+     kernels (up to 9 outputs per thread) that share the first MV fetch
+     (`mv_s0`), current depth sample (`d_here`), and per-pixel setup across
+     outputs; exact timestamps are passed in `MfgParams.out_t[9]`. Scene-cut
+     bypass writes the crisp `color_curr` sample once to all outputs.
+5. **Hot-path shader polish:**
+   - `MfgParams` carries precomputed `inv_width` / `inv_height`; no per-thread
+     `1/width` divisions in the burst kernels.
+   - Interpolation reuses the already-fetched `c_curr` sample on the
+     high-consistency interior path.
+   - Extrapolation skips the disocclusion depth fetch when `mv_jump_px <= 2`
+     (the hole path requires a >2 px jump, so smooth pixels skip the depth
+     sample/occlusion test with identical results).
+   - Added `mfg_accel_probe` (samples every 4th prepared MV pixel against
+     previous-frame MVs) and a GPU-side accel flag in the ring slot: when the
+     MV field is unchanged (zero acceleration), second-order extrapolation is a
+     no-op and the entire burst skips the `mv_field_prev` fetch and acceleration
+     math. Accelerating scenes still take the exact v0.8 second-order path
+     (`+1.13 dB`).
+   - Replaced the 5-tap Catmull-Rom path with single-tap linear resampling:
+     all measured PSNR/SSIM gates improve or match (`INTERPOLATE x4 39.25 dB`,
+     `x10 41.14 dB`; `EXTRAPOLATE x4 38.92 dB`, `x10 38.73 dB / SSIM 0.9962`)
+     while removing 4 texture fetches and filter ALU per pixel.
+6. **Docs:** added
+   [ADR-007](ADR/ADR-007-v1-concurrent-burst-and-tiled-mv-prep.md), updated
+   `README.md` with the v1.0.0 benchmark table and design notes.
+
+### Measurements (`make clean && make test && make bench`, STRICT — no `MFG_SHARED_GPU`, Apple M4 Max, 1080p, universal `x86_64 arm64`)
+
+```
+metal-mfg 1.0.0 | GPU: Apple M4 Max
+  x2 (1 gen frames @ 1080p): burst_gpu=0.335 ms (0.335 ms/gen-frame) | avg_PSNR=37.09 dB, min_PSNR=37.09 dB | avg_SSIM=0.9976, min_SSIM=0.9976
+  x3 (2 gen frames @ 1080p): burst_gpu=0.408 ms (0.204 ms/gen-frame) | avg_PSNR=38.43 dB, min_PSNR=37.16 dB | avg_SSIM=0.9978, min_SSIM=0.9970
+  x4 (3 gen frames @ 1080p): burst_gpu=0.503 ms (0.168 ms/gen-frame) | avg_PSNR=39.25 dB, min_PSNR=37.09 dB | avg_SSIM=0.9974, min_SSIM=0.9966
+  x6 (5 gen frames @ 1080p): burst_gpu=0.677 ms (0.135 ms/gen-frame) | avg_PSNR=39.97 dB, min_PSNR=37.09 dB | avg_SSIM=0.9979, min_SSIM=0.9970
+  optical-flow fallback x2 (mv=NULL, depth=NULL @ 1080p): burst_gpu=0.821 ms | avg_PSNR=40.04 dB (repeat=26.72 dB), min_PSNR=40.04 dB | avg_SSIM=0.9970
+  optical-flow fallback x4 (mv=NULL, depth=NULL @ 1080p): burst_gpu=0.990 ms | avg_PSNR=42.12 dB (repeat=29.85 dB), min_PSNR=40.04 dB | avg_SSIM=0.9971
+  hybrid MTLFX x2 (1 gen frames @ 1080p): burst_gpu=3.721 ms | avg_PSNR=48.70 dB, min_PSNR=48.70 dB | avg_SSIM=0.9995 | active_backend=HYBRID_MTLFX
+  hybrid MTLFX x4 (3 gen frames @ 1080p): burst_gpu=2.740 ms | avg_PSNR=43.52 dB, min_PSNR=39.46 dB | avg_SSIM=0.9979 | active_backend=HYBRID_MTLFX
+    hybrid x4 per-frame: t=0.25 PSNR=39.46 SSIM=0.9962 | t=0.50 PSNR=48.70 SSIM=0.9995 | t=0.75 PSNR=42.40 SSIM=0.9980
+    hybrid x4 hierarchical t=0.25/0.75 vs full-displacement (same shader): avg_PSNR 40.34 -> 40.93 dB (+0.60), avg_SSIM 0.9973 -> 0.9971 (-0.0002)
+    hybrid x4 hierarchical t=0.25/0.75 vs v0.5 full-displacement: avg_PSNR 38.60 -> 40.93 dB | min_PSNR 38.30 -> 39.46 dB | avg_SSIM 0.9964 -> 0.9971
+  mv auto-calib: uncalibrated x4 avg_PSNR=15.48 dB -> locked sx=-0.00052083336 sy=0.00092592591 (probe 0.076 ms, err best=0.00259 vs next=0.06016) -> calibrated x4 avg_PSNR=39.25 dB, min=37.09 dB
+  mv auto-calib (auto_calibrate_mv=1, first encode): x4 avg_PSNR=39.25 dB, locked sx=-0.00052083336 sy=0.00092592591, probes=1
+  static-frame auto-calib guard: static frame left mv_calibrated=false (no bogus scale), retry locked sx=-0.00052083336 sy=0.00092592591 (probes=2)
+  anti-ghosting (60 px/frame, disocclusion mask=24263 px): ghost_pixels=0 (naive 50/50=21263) | vacated-region PSNR(t>=0.5)=108.13 dB (MSE 0.0000000, 0/20837 px differ; naive 10.07 dB, MSE 6399.7; t<0.5 hard=13.22 dB) | full avg_PSNR=31.43 dB
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.25: exposed_mask=4144 px | ghost_pixels=0 (naive=4144) | masked_PSNR=41.41 dB | full_PSNR=46.81 dB, SSIM=0.9973
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.75: exposed_mask=13018 px | ghost_pixels=0 (naive=13018) | masked_PSNR=46.92 dB | full_PSNR=56.04 dB, SSIM=0.9995
+  presenter headless: 6 frames ordered (5 interp + real), monotonic_violations=0, submit_cpu=0.030 ms, burst_gpu=0.112 ms
+  presenter stale skip: stale_drops=4, frames_presented=13, monotonic_violations=0
+  presenter x1 pass-through: 1 real frame, monotonic_violations=0
+  presenter x10 zero-holdback extrap: 1 real (t=0) + 9 extrap frames, monotonic_violations=0, burst_gpu=0.129 ms
+  x8 (7 gen frames @ 1080p): burst_gpu=0.962 ms (0.137 ms/gen-frame) | avg_PSNR=40.81 dB, min_PSNR=36.47 dB
+  x10 (9 gen frames @ 1080p): burst_gpu=1.018 ms (0.113 ms/gen-frame) | avg_PSNR=41.14 dB, min_PSNR=36.25 dB
+  zero-holdback extrap x4 (3 future frames @ 1080p): burst_gpu=0.585 ms (0.195 ms/frame) | interior_PSNR=38.92 dB (min 35.68 dB) | SSIM=0.9962 | holdback=0.0 ms
+  zero-holdback extrap x10 (9 future frames @ 1080p): burst_gpu=0.985 ms (0.109 ms/frame) | interior_PSNR=38.73 dB (min 34.44 dB) | SSIM=0.9962 | holdback=0.0 ms
+  accelerating-pan x10 extrap: 1st-order avg_PSNR=24.56 dB (SSIM=0.8137) -> 2nd-order avg_PSNR=25.69 dB (min 18.23 dB, SSIM=0.8566; supplied mv_prev=25.69 dB) | delta=+1.13 dB
+  wide-hole x10 extrap (60 px/frame, vacated strip mask=41904 px): foreground_stretch_leaks=0 (raw boundary=1636) | max_luma=116.9 | strip_PSNR=23.94 dB
+  scene-cut guard x4 INTERPOLATE: scene_cuts_detected=1 | all 3 frames match color_curr (min_PSNR=99.00 dB)
+  scene-cut guard x10 EXTRAPOLATE: scene_cuts_detected=1 | all 9 frames match color_curr (min_PSNR=99.00 dB)
+  scene-cut guard disabled (x4 INTERPOLATE): scene_cuts_detected=0 | smeared frame PSNR=12.64 dB
+  scene-cut guard false-positive check (60 px/frame pan, x4 INTERPOLATE): scene_cuts_detected=0
+  scene-cut guard false-positive check (60 px/frame pan, x10 EXTRAPOLATE): scene_cuts_detected=0
+ALL metal-mfg GPU TESTS PASSED!
+```
+
+```
+metal-mfg 1.0.0 benchmark | GPU: Apple M4 Max | 1920x1080 | best of 5 bursts
+Mode          Mult  Frames   Burst GPU ms     ms/frame  PSNR avg dB  PSNR min dB       SSIM     Holdback ms
+------------------------------------------------------------------------------------------------------
+INTERPOLATE      2x       1          0.327        0.327        37.09        37.09     0.9976           16.67
+INTERPOLATE      3x       2          0.386        0.193        38.43        37.16     0.9978           22.22
+INTERPOLATE      4x       3          0.520        0.173        39.25        37.09     0.9974           25.00
+INTERPOLATE      6x       5          0.690        0.138        39.97        37.09     0.9979           27.78
+INTERPOLATE      8x       7          0.827        0.118        40.81        36.47     0.9973           29.17
+INTERPOLATE     10x       9          1.029        0.114        41.14        36.25     0.9972           30.00
+EXTRAPOLATE      2x       1          0.345        0.345        38.81        38.81     0.9967            0.00
+EXTRAPOLATE      3x       2          0.406        0.203        38.94        36.52     0.9968            0.00
+EXTRAPOLATE      4x       3          0.498        0.166        38.92        35.68     0.9962            0.00
+EXTRAPOLATE      6x       5          0.645        0.129        39.54        35.12     0.9969            0.00
+EXTRAPOLATE      8x       7          0.817        0.117        38.88        34.58     0.9960            0.00
+EXTRAPOLATE     10x       9          0.958        0.106        38.73        34.44     0.9962            0.00
+Holdback is theoretical real-frame latency at 30 FPS real input (interpolate) or 0.0 ms (zero-holdback extrapolate).
+
+Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu=0.411 ms | all 9 frames match color_curr min_PSNR=99.00 dB
+Scene-cut guard false triggers across x2..x10 table bursts: 0
+```
+
+### Lessons
+18. **Tiling MV preparation turns scattered gathers into SRAM arithmetic.**
+    Loading a 20×20 apron tile once per 16×16 group (1.56 loads/thread) and
+    evaluating the 12-tap depth star + 3×3 divergence from threadgroup memory
+    cuts `mfg_prepare_mv` dramatically; mapping lower-res MV/depth through the
+    same tile keeps 720p sources on the fast path with identical nearest
+    sampling.
+19. **One concurrent encoder + full threadgroups beats encoder transitions.**
+    Using `MTLDispatchTypeConcurrent`, texture/buffer barriers, and
+    `dispatchThreadgroups:` removes per-frame encoder setup and non-uniform
+    dispatch overhead; multi-output burst kernels share common pixel fetches and
+    write all outputs from one dispatch.
+20. **Precompute invariants and skip no-op work only when provably safe.**
+    Host-computed reciprocals, reusing `c_curr`, and skipping the hole depth
+    fetch when `mv_jump_px <= 2` preserve exact results. The zero-acceleration
+    probe skips the expensive `mv_field_prev` fetch on steady scenes while
+    accelerating pans still hit the full 2nd-order path (`+1.13 dB`).
+21. **Measure quality instead of assuming filter cost equals fidelity.** On
+    every hard v1.0 gate, hardware linear resampling matched or beat the 5-tap
+    Catmull-Rom path (`x4 39.25 vs 39.22 dB`, `x10 41.14 vs 41.06 dB`,
+    extrapolation `38.92/38.73 dB`) while removing four texture fetches per
+    pixel; the quality gates, not the implementation history, decide.
