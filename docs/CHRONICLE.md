@@ -245,6 +245,114 @@ Live 1080p x4 testing on Apple M4 Max (30 real FPS → 116–126 FPS shown, GPU 
 
 ---
 
+## v0.6 — Hierarchical midpoint chaining, edge clamping, static-frame calibration guard
+
+**Date:** 2026-12-15
+
+### Motivation
+
+v0.5's two-frame `depth_prev` rejection removed the large double-face halo, but
+three items remained for live Hybrid x4 / general quality:
+
+1. Hybrid x4 still synthesized `t = 0.25 / 0.75` directly from
+   `(color_prev, color_curr)` across the full frame displacement, leaving a
+   full-width disocclusion band on each half-step.
+2. Residual edge ghosting came from a 3×3 depth-dilation footprint, a single
+   MV refinement step on curved/fast pans, and no local colour-gamut clamp
+   near silhouettes.
+3. Static/loading frames with zero motion tied all 8 auto-calibration
+   candidates and could lock a bogus UV scale.
+
+### What changed
+
+1. **Hierarchical midpoint chaining (Hybrid x4):** MetalFX generates `mid =
+   out_textures[1]` (`t = 0.50`) first; `out_textures[0]` (`t = 0.25`) is
+   synthesized from `(color_prev, mid)` at local `t = 0.50` with `mv * 0.5`;
+   `out_textures[2]` (`t = 0.75`) from `(mid, color_curr)` with `mv * 0.5`.
+   The compute kernels read `ctx->mtlfx_scratch` directly (it already has
+   `MTLTextureUsageShaderRead`), so caller outputs need no extra usage flags.
+2. **Shader hardening:** `mfg_prepare_mv` now uses a 13-tap 5×5 cross/star
+   (3×3 + `±2` cardinal taps) for closest-depth foreground MV dilation;
+   `mfg_interpolate_frame` performs 2-step fixed-point MV refinement (second
+   step skipped when the field is locally constant) and a gated TAA-style 3×3
+   neighbourhood min/max colour clamp from the selected/non-occluded source.
+3. **Static-frame calibration guard:** in `metal_mfg_calibrate_mv`, if
+   `max_err - min_err < 0.002f` across the 8 candidates, return `false` without
+   locking and leave `mv_calibrated` / `mv_calibration_attempted` false so
+   auto-calibration retries on the next frame with real motion.
+4. **Expanded GPU tests:** orbit two-frame `depth_prev` ghosting at both
+   `t = 0.25` and `t = 0.75`, static-frame guard (auto + explicit), and a
+   Hybrid x4 hierarchical vs full-displacement comparison. `METAL_MFG_VERSION`
+   is `0.6.0`.
+
+### Measurements (`make test`, Apple M4 Max, macOS 27.0, 1080p)
+
+```
+metal-mfg 0.6.0 | GPU: Apple M4 Max
+x2 (1 gen frame): burst_gpu=0.381 ms (0.381 ms/frame) | avg_PSNR=37.09 dB, min_PSNR=37.09 dB | avg_SSIM=0.9976, min_SSIM=0.9976
+x3 (2 gen frames): burst_gpu=0.542 ms (0.271 ms/frame) | avg_PSNR=38.43 dB, min_PSNR=37.16 dB | avg_SSIM=0.9978, min_SSIM=0.9970
+x4 (3 gen frames): burst_gpu=0.584 ms (0.195 ms/frame) | avg_PSNR=39.25 dB, min_PSNR=37.09 dB | avg_SSIM=0.9974, min_SSIM=0.9966
+x6 (5 gen frames): burst_gpu=0.772 ms (0.154 ms/frame) | avg_PSNR=39.97 dB, min_PSNR=37.09 dB | avg_SSIM=0.9979, min_SSIM=0.9970
+optical-flow fallback x2: burst_gpu=0.745 ms | avg_PSNR=40.04 dB (repeat=26.72 dB), min_PSNR=40.04 dB | avg_SSIM=0.9970
+optical-flow fallback x4: burst_gpu=0.825 ms | avg_PSNR=42.12 dB (repeat=29.85 dB), min_PSNR=40.04 dB | avg_SSIM=0.9971
+hybrid MTLFX x2: burst_gpu=2.490 ms | avg_PSNR=48.70 dB, min_PSNR=48.70 dB | avg_SSIM=0.9995
+hybrid MTLFX x4: burst_gpu=2.866 ms | avg_PSNR=43.52 dB, min_PSNR=39.46 dB | avg_SSIM=0.9979
+  hybrid x4 per-frame: t=0.25 PSNR=39.46 SSIM=0.9962 | t=0.50 PSNR=48.70 SSIM=0.9995 | t=0.75 PSNR=42.40 SSIM=0.9980
+  hybrid x4 hierarchical t=0.25/0.75 vs full-displacement (same shader):
+    avg_PSNR 40.34 -> 40.93 dB (+0.60), avg_SSIM 0.9973 -> 0.9971 (-0.0002)
+  hybrid x4 hierarchical t=0.25/0.75 vs v0.5 full-displacement:
+    avg_PSNR 38.60 -> 40.93 dB | min_PSNR 38.30 -> 39.46 dB | avg_SSIM 0.9964 -> 0.9971
+mv auto-calib: uncalibrated x4 avg_PSNR=15.48 dB -> locked sx=-0.00052083336 sy=0.00092592591
+  (probe 0.069 ms, err best=0.00259 vs next=0.06016) -> calibrated x4 avg_PSNR=39.25 dB, min_PSNR=37.09 dB
+mv auto-calib (auto_calibrate_mv=1, first encode): x4 avg_PSNR=39.25 dB, locked sx=-0.00052083336 sy=0.00092592591, probes=1
+static-frame auto-calib guard: static frame left mv_calibrated=false (no bogus scale),
+  retry locked sx=-0.00052083336 sy=0.00092592591 (probes=2)
+anti-ghosting (60 px/frame, disocclusion mask=24263 px):
+  ghost_pixels=0 (naive 50/50=21263) | vacated-region PSNR(t>=0.5)=108.13 dB
+  (MSE 0.0000000, 0/20837 px differ; naive 10.07 dB, MSE 6399.7; t<0.5 hard=13.22 dB)
+  | full avg_PSNR=31.43 dB
+orbit depth_prev (30 px/frame bg, stationary fg) t=0.25:
+  exposed_mask=4144 px | ghost_pixels=0 (naive=4144) | masked_PSNR=41.41 dB | full_PSNR=46.81 dB, SSIM=0.9973
+orbit depth_prev (30 px/frame bg, stationary fg) t=0.75:
+  exposed_mask=13018 px | ghost_pixels=0 (naive=13018) | masked_PSNR=46.92 dB | full_PSNR=56.04 dB, SSIM=0.9995
+presenter headless: 6 frames ordered (5 interp + real), monotonic_violations=0, submit_cpu=0.029 ms, burst_gpu=0.079 ms
+presenter stale skip: stale_drops=4, frames_presented=13, monotonic_violations=0
+presenter x1 pass-through: 1 real frame, monotonic_violations=0
+```
+
+### v0.5 → v0.6
+
+| Metric | v0.5 | v0.6 | Delta |
+|---|---|---|---|
+| x2 avg PSNR / SSIM | 34.85 dB / 0.9956 | **37.09 dB / 0.9976** | +2.24 dB / +0.0020 |
+| x4 avg PSNR / SSIM | 37.35 dB / 0.9961 | **39.25 dB / 0.9974** | +1.90 dB / +0.0013 |
+| x6 avg PSNR / SSIM | 38.22 dB / 0.9970 | **39.97 dB / 0.9979** | +1.75 dB / +0.0009 |
+| x6 burst GPU | 0.638 ms | **0.772 ms** (0.691–0.772 ms run-to-run) | under 0.85 ms target |
+| hybrid x4 avg / min PSNR | 41.97 / 38.30 dB | **43.52 / 39.46 dB** | +1.55 / +1.16 dB |
+| hybrid x4 avg SSIM | 0.9974 | **0.9979** | +0.0005 |
+| hybrid x4 t=0.25/0.75 avg PSNR | 38.60 dB | **40.93 dB** | +2.33 dB |
+| hybrid x4 t=0.25/0.75 avg SSIM | 0.9964 | **0.9971** | +0.0007 |
+| hybrid x4 t=0.25/0.75 min PSNR | 38.30 dB | **39.46 dB** | +1.16 dB |
+| silhouette full avg PSNR | 29.30 dB | **31.43 dB** | +2.13 dB |
+
+Ghosting metrics stayed at the v0.4/v0.5 floor on the existing 60 px/frame
+regression (0 ghost pixels, masked MSE 0.0000000) and the new orbit regression
+reports 0 ghost pixels at both `t = 0.25` (4 144 px exposed mask) and
+`t = 0.75` (13 018 px exposed mask).
+
+### Verification
+
+```
+make clean && make test && make viewer
+lipo -info build/libmetal_mfg.dylib
+→ Architectures in the fat file: build/libmetal_mfg.dylib are: x86_64 arm64
+```
+
+0 warnings, 0 errors under `-Wall -Wextra -Werror`; GPU test binary wall time
+1.00 s (clean build + test 2.52 s); headless, no GUI window launched.
+
+---
+
 ## Lessons learned (cumulative)
 
 1. **Flicker is a scheduling bug.** Every frame can be pixel-perfect and the
@@ -266,3 +374,14 @@ Live 1080p x4 testing on Apple M4 Max (30 real FPS → 116–126 FPS shown, GPU 
 7. **Trust only the reproducible number.** Timing = best of 5, quality =
    deterministic, and historical rows are re-measured from the tagged commit
    (worktrees) rather than recalled, so the tables above are comparable.
+8. **Chain midpoints instead of stretching one warp.** Halving the displacement
+   per half-step halves the disocclusion band; with MetalFX's midpoint already
+   reading `ShaderRead` on the scratch texture, hierarchy costs no extra API
+   surface.
+9. **Gate expensive shader work by geometry, not globally.** The second MV
+   refinement tap and 3×3 TAA colour clamp only execute where the field varies
+   or edges/disocclusions are present, keeping x6 inside the 0.85 ms budget
+   while raising every multiplier by 1.75–2.24 dB.
+10. **A probe that cannot discriminate must not vote.** Returning `false` on a
+    static frame and leaving retry flags clear turns the auto-calibrator from a
+    one-shot trap into a self-healing guard.

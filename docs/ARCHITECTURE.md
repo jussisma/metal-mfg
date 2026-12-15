@@ -10,7 +10,7 @@ kernels, no third-party dependencies.
 | Public headers | `include/metal_mfg.h`, `include/metal_mfg_presenter.h` |
 | Shaders | `shaders/mfg_interpolate.metal` (embedded into the dylib at build time) |
 | Reference hardware | Apple M4 Max (40-core GPU, 64 GB), macOS 27.0, 1920×1080 @144 Hz |
-| Verified | `make test` — 0 warnings with `-Wall -Wextra -Werror`, 0.98 s wall |
+| Verified | `make test` — 0 warnings with `-Wall -Wextra -Werror`, 1.00 s test wall (2.52 s clean build + test) |
 
 ---
 
@@ -36,15 +36,17 @@ display, so the display controller never sees an out-of-order swap.
 ┌──────────────────── metal_mfg_encode_burst ──────────────────┐
 │                                                              │
 │  [1] mfg_prepare_mv          (once per real frame)            │
-│        depth 3×3 → silhouette mask (z)                        │
+│        depth 5×5 star (13 taps) → silhouette mask (z)         │
 │        MV 3×3    → divergence in px (w)                       │
 │        foreground MV dilation across depth edges → RGBA16F    │
 │                                                              │
 │  [2] mfg_interpolate_frame   (M-1 dispatches, full res)       │
 │        bidirectional warp at t ∈ {1/M … (M-1)/M}             │
+│        2-step fixed-point MV refinement                       │
 │        photometric test → soft blend | hard select            │
 │        depth occlusion order → which sample wins              │
 │        bilateral hole fill from the selected side only         │
+│        gated 3×3 TAA neighbourhood min/max colour clamp       │
 │                                                              │
 └───────────┬──────────────────────────────────────────────────┘
             │  out_textures[0 … M-2]
@@ -62,8 +64,11 @@ Two optional paths:
 * **No motion vectors** → a 5-pass GPU optical-flow fallback estimates the
   dense field from `(color_prev, color_curr)` alone.
 * **`METAL_MFG_BACKEND_HYBRID_MTLFX`** → `MTLFXFrameInterpolator` is used for
-  `t = 0.5` when macOS 26+ and the MetalFX framework are present, with the
-  compute path filling the remaining `t` values and acting as fallback.
+  `t = 0.5` when macOS 26+ and the MetalFX framework are present. For x4 the
+  other frames use hierarchical midpoint chaining: `t = 0.25` interpolates
+  `(prev, mid)` and `t = 0.75` interpolates `(mid, curr)` at local `t = 0.5`
+  with `mv * 0.5`, halving the disocclusion band. The compute path acts as
+  fallback.
 
 ---
 
@@ -87,6 +92,7 @@ typedef struct MetalMfgFrameInputs {
     void *color_curr;      // id<MTLTexture>, required
     void *depth_curr;      // id<MTLTexture>, optional (NULL)
     void *motion_vectors;  // id<MTLTexture>, optional (NULL → optical flow)
+    void *depth_prev;      // v0.5: optional previous-frame depth for exact two-frame occlusion rejection
 } MetalMfgFrameInputs;
 ```
 
@@ -94,7 +100,10 @@ typedef struct MetalMfgFrameInputs {
 `active_multiplier`, and (v0.4) the calibration diagnostics
 `mv_calibrated`, `mv_calibration_probes`, `mv_scale_x/y`,
 `last_calibration_ms`, and `mv_calib_error[8]` — the mean photometric error of
-each of the eight candidate MV conventions, in candidate-index order:
+each of the eight candidate MV conventions, in candidate-index order. A probe
+whose candidate errors all fall within 0.002 (static/loading frame) does not
+lock a scale: `mv_calibrated` stays false and auto-calibration retries on the
+next frame with motion.
 
 | index | sign X | sign Y | unit |
 |---|---|---|---|
@@ -152,6 +161,12 @@ each of the eight candidate MV conventions, in candidate-index order:
 ≈ **44 MiB** per context at 1080p, all `MTLStorageModePrivate`. Pipeline
 states are compiled once per context from the embedded MSL source.
 
+When the Hybrid MetalFX backend is active, a lazily-created private
+`mtlfx_scratch` texture (same format as color, `outputTextureUsage |
+MTLTextureUsageShaderRead`) holds the MetalFX `t = 0.5` midpoint. In x4 it is
+also read directly by the compute kernels as the midpoint source for the
+hierarchical `t = 0.25 / 0.75` half-steps.
+
 ### 3.2 Per presenter (`metal_mfg_presenter_create`)
 
 Three ring slots, each holding private snapshots of `prev`, `curr`, `depth`,
@@ -180,8 +195,8 @@ threadgroup for its reduction.
 
 | Kernel | Grid | Frequency | Work |
 |---|---|---|---|
-| `mfg_prepare_mv` | W×H | once per burst | 3×3 depth edge, foreground MV dilation, 3×3 MV divergence |
-| `mfg_interpolate_frame` | W×H | M−1 per burst | bidirectional warp, anti-ghosting decision, hole fill |
+| `mfg_prepare_mv` | W×H | once per burst | 5×5 cross/star (13-tap) depth edge + foreground MV dilation, 3×3 MV divergence |
+| `mfg_interpolate_frame` | W×H | M−1 per burst | 2-step MV refinement, bidirectional warp, anti-ghosting decision, hole fill, gated 3×3 neighbourhood colour clamp |
 | `mfg_flow_luma_half` | W/2×H/2 | optical flow only | 2×2 box downsample + luma |
 | `mfg_flow_luma_coarse` | W/4×H/4 | optical flow only | 2×2 box downsample of half-res |
 | `mfg_flow_match_coarse` | W/8×H/8 | optical flow only | ±12 quarter-res steps (= ±48 px) + ±1 refine |
@@ -193,14 +208,14 @@ Measured on M4 Max @1080p (best of 5 bursts, `GPUEndTime − GPUStartTime`):
 
 | Path | Burst | Per generated frame |
 |---|---|---|
-| compute x2 | 0.220 ms | 0.220 ms |
-| compute x4 | 0.380 ms | 0.127 ms |
-| compute x6 | 0.564 ms | 0.113 ms |
-| optical flow x2 | 0.455 ms | 0.455 ms |
-| optical flow x4 | 0.572 ms | 0.143 ms |
-| hybrid MTLFX x2 | 2.736 ms | 2.736 ms |
-| hybrid MTLFX x4 | 3.117 ms | 1.039 ms |
-| MV convention probe | 0.08 ms warm, 0.12–0.18 ms first dispatch | — (one-shot) |
+| compute x2 | 0.381 ms | 0.381 ms |
+| compute x4 | 0.584 ms | 0.195 ms |
+| compute x6 | 0.772 ms | 0.154 ms |
+| optical flow x2 | 0.745 ms | 0.745 ms |
+| optical flow x4 | 0.825 ms | 0.206 ms |
+| hybrid MTLFX x2 | 2.490 ms | 2.490 ms |
+| hybrid MTLFX x4 | 2.866 ms | 0.955 ms |
+| MV convention probe | 0.069 ms warm (0.1–0.3 ms first dispatch) | — (one-shot) |
 
 Burst timings move by ±0.05 ms run to run on an otherwise idle machine (more
 under load — `submit_cpu` alone has measured 0.031–0.283 ms). The figures above
@@ -215,36 +230,47 @@ are from one full-verification run; every one of them is reproduced by
 
 Motion vectors are per current-frame pixel but the *surface* that pixel belongs
 to may differ from the surface at the target time. `mfg_prepare_mv` therefore
-dilates motion across depth discontinuities: it samples a 3×3 depth
-neighbourhood, and whenever a neighbour is closer than the centre (reversed-Z:
-greater) with a relative depth difference > 0.002, the neighbour's MV replaces
-the centre's. Bilinear sampling of the resulting field makes background pixels
-near a silhouette inherit the occluder's motion, which keeps the warp pair
-photometrically consistent right up to the edge.
+dilates motion across depth discontinuities: it samples a 5×5 cross/star
+(3×3 + `±2` cardinal taps = 13 taps including centre), and whenever a neighbour
+is closer than the centre (reversed-Z: greater) with a relative depth
+difference > 0.002, the neighbour's MV replaces the centre's. The wider star
+keeps thick silhouette edges from leaking background MVs. Bilinear sampling of
+the resulting field makes background pixels near a silhouette inherit the
+occluder's motion, which keeps the warp pair photometrically consistent right
+up to the edge.
 
 The same pass writes:
 
 * `z` — `smoothstep(0.015, 0.12, max relative depth difference)` (silhouette mask),
 * `w` — the maximum 3×3 MV divergence in pixels, after scaling. Computing this
   once per real frame rather than once per interpolated frame is what keeps x6
-  inside the 0.8 ms budget (it removed ~0.5 ms from the v0.4 draft).
+  inside the 0.85 ms budget.
 
 ### 5.2 Bidirectional warp and selection
 
 For an output pixel at normalized `uv`:
 
 ```
-mv        = MV(uv - (1 - t) · MV(uv))      // one refinement step, re-indexes the
-                                            // field at the estimated surface position
+mv0       = mv_gain · MV(uv)
+mv1       = mv_gain · MV(clamp(uv - (1 - t) · mv0))    // refinement step 1
+mv2       = mv_gain · MV(clamp(uv - (1 - t) · mv1))    // step 2, skipped when
+                                                         // mv1 == mv0 (converged)
+mv        = mv2
 uv_prev   = uv + t · mv
 uv_curr   = uv - (1 - t) · mv
 c_prev    = color_prev[uv_prev]             // linear, clamp-to-edge
 c_curr    = color_curr[uv_curr]
 residual  = luma(|c_prev − c_curr|) + 0.5 · max_channel(|c_prev − c_curr|)
-guard     = max(smoothstep(4 px, 10 px, mv_divergence), 0.75 · depth_edge)
+guard     = max(smoothstep(4 · mv_gain px, 10 · mv_gain px, mv_divergence),
+                0.75 · depth_edge)
 conf      = (1 − smoothstep(lo, hi, residual)) · (1 − guard)
 soft      = smoothstep(0.30, 0.95, conf)
 ```
+
+`mv_gain` is `1.0` for normal frames and `0.5` for the hierarchical x4
+half-steps. The second refinement tap is skipped on locally constant motion
+fields to keep x6 inside budget while retaining two-step accuracy where the
+field varies.
 
 `lo`/`hi` are the photometric consistency window, narrowed by
 `ghosting_strictness` (`lo = mix(0.100, 0.030, s)`, `hi = mix(0.300, 0.090, s)`).
@@ -266,6 +292,13 @@ The output weight is `w_curr = mix(w_hard, t, soft)`, so:
 Disoccluded pixels additionally get an 8-tap joint-bilateral fill (spatial ×
 photometric × depth weights, 1.25 px step) sampled **from the selected side
 only**, so the fill can never average two surfaces.
+
+Finally, near edges/disocclusions (`clamp_gate = saturate(max(2·inconsistency,
+guard)) > 0.004`, `soft < 0.999`), the result is mixed toward a TAA-style
+per-channel 3×3 neighbourhood min/max clamp measured from the selected
+(temporally closer / non-occluded) source side. Phantom colours outside the
+local surface gamut cannot cross a silhouette; consistent interior pixels skip
+the clamp entirely.
 
 ### 5.3 Out-of-bounds handling
 
@@ -302,7 +335,12 @@ rather than supplied.
 ## 7. Backend C: Hybrid MetalFX (`MACOS 26+`)
 
 `METAL_MFG_BACKEND_HYBRID_MTLFX` uses `MTLFXFrameInterpolator` for `t = 0.5`
-(x2, and the midpoint of x4) and the compute path for `t = 0.25 / 0.75`.
+(x2, and the midpoint of x4). For x4, `t = 0.25` and `t = 0.75` use
+hierarchical midpoint chaining: `t = 0.25` interpolates `(color_prev, mid)` and
+`t = 0.75` interpolates `(mid, color_curr)` at local `t = 0.5` with `mv * 0.5`,
+halving the disocclusion displacement on both half-steps. `mid` is read
+directly from `ctx->mtlfx_scratch` (already `ShaderRead`) while the same result
+is blitted into the caller's `out_textures[1]`.
 
 * The MetalFX framework is weak-linked (`-weak_framework MetalFX`), so the
   dylib still loads on systems without it.
@@ -320,9 +358,11 @@ rather than supplied.
   compute path within the same command buffer; `active_backend` reports which
   path actually ran.
 
-MetalFX is **2–4× more expensive** than the compute path here (2.79 ms vs
-0.22 ms for x2) for +13.9 dB at the midpoint. It is exposed as a quality
-option, not the default.
+MetalFX is **6–7× more expensive** than the compute path here (2.49 ms vs
+0.38 ms for x2) for +11.6 dB at the midpoint (48.70 vs 37.09 dB). It is
+exposed as a quality option, not the default. In x4, hierarchical midpoint
+chaining raises the early frames from 38.60 to 40.93 dB average PSNR and
+0.9964 to 0.9971 average SSIM at the same ~2.87 ms burst cost.
 
 ---
 
@@ -368,6 +408,7 @@ Presentation spacing uses `presentDrawable:afterMinimumDuration:` with
 | `depth_curr == NULL` | depth-edge dilation, occlusion classification and depth-weighted fill disabled; MV divergence still guards silhouettes |
 | `motion_vectors == NULL` | optical-flow fallback, same interpolation stage |
 | MetalFX unsupported / throws | per-frame compute fallback, `active_backend` updated |
+| static/loading frame during MV auto-calibration | probe returns `false`, no scale locked, flags left retryable |
 | drawable unavailable (occluded window) | presentation loop stops cleanly, stats unchanged |
 | newer real frame mid-burst | stale skip, `stale_drops` increments, order preserved |
 | `out_count != multiplier − 1` | `false`, nothing encoded |
@@ -386,11 +427,16 @@ lipo -info build/libmetal_mfg.dylib      # x86_64 arm64
 
 1. compute x2/x3/x4/x6 — PSNR/SSIM per generated frame + burst GPU time,
 2. optical-flow fallback x2/x4 — quality vs a frame-repeat baseline,
-3. hybrid MTLFX x2/x4 — skipped gracefully when unavailable,
+3. hybrid MTLFX x2/x4 — skipped gracefully when unavailable; x4 asserts
+   hierarchical midpoint chaining improves `t = 0.25 / 0.75` min PSNR and
+   avg SSIM vs the v0.5 full-displacement baseline,
 4. MV convention auto-calibration — inverted sign + pixel units, explicit and
-   automatic, exact scale recovery, PSNR recovery 15.48 → 37.35 dB,
+   automatic, exact scale recovery, PSNR recovery 15.48 → 39.25 dB; static
+   frame guard leaves calibration unlocked and retries on real motion,
 5. fast-silhouette anti-ghosting — 60 px/frame, disocclusion mask derived from
-   the data, ghost-pixel count and masked PSNR vs a naive 50/50 blend,
-6. presenter — monotonic ordering, stale skip, x1 pass-through.
+   the data, zero ghost pixels, masked MSE 0.0000000 vs naive 50/50 blend,
+6. two-frame `depth_prev` orbiting-foreground — stationary character over
+   30 px/frame background, zero ghost pixels at both `t = 0.25` and `t = 0.75`,
+7. presenter — monotonic ordering, stale skip, x1 pass-through.
 
 `docs/CHRONICLE.md` records the measurements behind every number in this file.
