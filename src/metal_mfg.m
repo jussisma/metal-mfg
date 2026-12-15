@@ -795,8 +795,12 @@ bool metal_mfg_encode_burst(
 ) {
     if (!ctx || !mtl_command_buffer || !inputs || !out_textures) return false;
     if (!inputs->color_prev || !inputs->color_curr) return false;
-    uint32_t expected = ctx->config.multiplier - 1;
-    if (out_count != expected) return false;
+    uint32_t max_out = ctx->config.multiplier - 1;
+    // Allow dynamic per-frame adaptive bursts: any out_count in [1 .. multiplier - 1]
+    // synthesizes evenly spaced timestamps t = (i + 1) / (out_count + 1) without
+    // recreating the context (e.g. dropping cleanly to x2 MTLFX at 60+ real FPS on 144 Hz).
+    if (out_count < 1 || out_count > max_out) return false;
+    const uint32_t eff_mult = out_count + 1;
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
@@ -805,9 +809,9 @@ bool metal_mfg_encode_burst(
 #if MFG_HAS_MTLFX
         if (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX &&
             inputs->motion_vectors != NULL && inputs->depth_curr != NULL &&
-            (ctx->config.multiplier == 2 || ctx->config.multiplier == 4)) {
+            (eff_mult == 2 || eff_mult == 4)) {
             id<MTLTexture> c0 = (__bridge id<MTLTexture>)out_textures[0];
-            if (ctx->config.multiplier == 2) {
+            if (eff_mult == 2) {
                 used_hybrid = encode_mtlfx_frame(ctx, cb, inputs, c0);
                 if (!used_hybrid) {
                     encode_mv_preparation(ctx, cb, inputs, false);
@@ -845,7 +849,7 @@ bool metal_mfg_encode_burst(
                     encode_mv_preparation(ctx, cb, inputs, false);
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     for (uint32_t i = 0; i < out_count; ++i) {
-                        float t = (float)(i + 1) / (float)ctx->config.multiplier;
+                        float t = (float)(i + 1) / (float)eff_mult;
                         encode_interp_dispatch(ctx, enc, inputs, t, (__bridge id<MTLTexture>)out_textures[i]);
                     }
                     [enc endEncoding];
@@ -855,11 +859,11 @@ bool metal_mfg_encode_burst(
 #endif
         {
             // Prepare motion vector field ONCE per real frame, then synthesize all
-            // (M - 1) frames in a single compute encoder.
+            // (eff_mult - 1) frames in a single compute encoder.
             encode_mv_preparation(ctx, cb, inputs, false);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             for (uint32_t i = 0; i < out_count; ++i) {
-                float t = (float)(i + 1) / (float)ctx->config.multiplier;
+                float t = (float)(i + 1) / (float)eff_mult;
                 encode_interp_dispatch(ctx, enc, inputs, t, (__bridge id<MTLTexture>)out_textures[i]);
             }
             [enc endEncoding];
