@@ -28,6 +28,8 @@ typedef struct MfgParams {
     float mv_divergence_px;
     float photometric_floor;
     uint32_t has_depth_prev;
+    uint32_t has_mv_prev;
+    float accel_damping;
 } MfgParams;
 
 typedef struct MfgCalibParams {
@@ -64,6 +66,8 @@ struct MetalMfgContext {
     id<MTLComputePipelineState> pso_flow_upsample;
     id<MTLComputePipelineState> pso_calib_probe;
     id<MTLTexture> mv_prepared;
+    id<MTLTexture> mv_prepared_prev;
+    bool has_mv_prev;
     bool mv_calibrated;
     bool mv_calibration_attempted;
 
@@ -177,6 +181,9 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         id<MTLTexture> mv_prepared = mfg_make_private_texture(device, config->width, config->height,
                                                               MTLPixelFormatRGBA16Float);
         if (!mv_prepared) return NULL;
+        id<MTLTexture> mv_prepared_prev = mfg_make_private_texture(device, config->width, config->height,
+                                                                   MTLPixelFormatRGBA16Float);
+        if (!mv_prepared_prev) return NULL;
 
         uint32_t half_w = (config->width + 1u) / 2u;
         uint32_t half_h = (config->height + 1u) / 2u;
@@ -209,6 +216,8 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         ctx->pso_flow_upsample = psos[7];
         ctx->pso_calib_probe = psos[8];
         ctx->mv_prepared = mv_prepared;
+        ctx->mv_prepared_prev = mv_prepared_prev;
+        ctx->has_mv_prev = false;
         ctx->luma_prev_half = luma_prev_half;
         ctx->luma_curr_half = luma_curr_half;
         ctx->luma_prev_coarse = luma_prev_coarse;
@@ -241,6 +250,7 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
         ctx->luma_prev_coarse = nil;
         ctx->luma_curr_half = nil;
         ctx->luma_prev_half = nil;
+        ctx->mv_prepared_prev = nil;
         ctx->mv_prepared = nil;
 #if MFG_HAS_MTLFX
         ctx->mtlfx_scratch = nil;
@@ -276,8 +286,36 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .mv_divergence_px = METAL_MFG_DEFAULT_MV_DIVERGENCE_PX,
         .photometric_floor = 0.0f,
         .has_depth_prev = inputs->depth_prev != NULL ? 1u : 0u,
+        .has_mv_prev = 0u,
+        .accel_damping = 0.45f,
     };
     return params;
+}
+
+static void encode_prepare_mv_to(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs,
+    id<MTLTexture> mv_source,
+    id<MTLTexture> depth_src,
+    bool has_depth,
+    id<MTLTexture> out_mv
+) {
+    id<MTLTexture> depth_tex = (has_depth && depth_src) ? depth_src : mv_source;
+    MfgParams params = make_base_params(ctx, inputs, 0.5f);
+    params.has_depth = has_depth ? 1u : 0u;
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:ctx->pso_prepare_mv];
+    [enc setTexture:mv_source atIndex:0];
+    [enc setTexture:depth_tex atIndex:1];
+    [enc setTexture:out_mv atIndex:2];
+    [enc setBytes:&params length:sizeof(params) atIndex:0];
+
+    MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc endEncoding];
 }
 
 static void encode_prepare_mv_from(
@@ -286,20 +324,31 @@ static void encode_prepare_mv_from(
     const MetalMfgFrameInputs *inputs,
     id<MTLTexture> mv_source
 ) {
-    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_source;
-    MfgParams params = make_base_params(ctx, inputs, 0.5f);
+    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : nil;
+    encode_prepare_mv_to(ctx, cb, inputs, mv_source, depth_tex, inputs->depth_curr != NULL,
+                         ctx->mv_prepared);
+}
 
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:ctx->pso_prepare_mv];
-    [enc setTexture:mv_source atIndex:0];
-    [enc setTexture:depth_tex atIndex:1];
-    [enc setTexture:ctx->mv_prepared atIndex:2];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
+// Prepare optional caller-provided previous-frame raw MVs into mv_prepared_prev.
+static void encode_prepare_mv_prev_from_input(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs
+) {
+    if (inputs->motion_vectors_prev == NULL) return;
+    id<MTLTexture> mv_prev_src = (__bridge id<MTLTexture>)inputs->motion_vectors_prev;
+    id<MTLTexture> depth_prev = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : nil;
+    encode_prepare_mv_to(ctx, cb, inputs, mv_prev_src, depth_prev, inputs->depth_prev != NULL,
+                         ctx->mv_prepared_prev);
+}
 
-    MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
-    MTLSize tg = MTLSizeMake(16, 16, 1);
-    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
+// Ping-pong prepared-MV textures so the current frame's prepared field becomes the
+// next real frame's previous-MV history at zero GPU cost.
+static void commit_mv_history(MetalMfgContext *ctx) {
+    id<MTLTexture> tmp = ctx->mv_prepared;
+    ctx->mv_prepared = ctx->mv_prepared_prev;
+    ctx->mv_prepared_prev = tmp;
+    ctx->has_mv_prev = true;
 }
 
 // Encode the 5-pass GPU optical-flow fallback: produces ctx->flow_full
@@ -462,10 +511,12 @@ static void encode_extrap_dispatch(
     id<MTLComputeCommandEncoder> enc,
     const MetalMfgFrameInputs *inputs,
     float alpha,
+    bool use_mv_prev,
     id<MTLTexture> out_color
 ) {
     MfgParams params = make_interp_params(ctx, inputs, alpha);
     params.mv_gain = 1.0f;
+    params.has_mv_prev = use_mv_prev ? 1u : 0u;
     id<MTLTexture> color_prev = inputs->color_prev
         ? (__bridge id<MTLTexture>)inputs->color_prev
         : (__bridge id<MTLTexture>)inputs->color_curr;
@@ -480,6 +531,7 @@ static void encode_extrap_dispatch(
     [enc setTexture:out_color atIndex:3];
     [enc setTexture:depth_tex atIndex:4];
     [enc setTexture:depth_prev_tex atIndex:5];
+    [enc setTexture:ctx->mv_prepared_prev atIndex:6];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
@@ -800,6 +852,7 @@ bool metal_mfg_encode_at(
         id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_color;
         maybe_auto_calibrate_mv(ctx, cb, inputs);
         bool used_hybrid = false;
+        bool prepared_mv = false;
         bool want_hybrid = (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX) &&
                            inputs->motion_vectors != NULL && inputs->depth_curr != NULL &&
                            fabsf(t - 0.5f) < 1e-4f;
@@ -811,7 +864,9 @@ bool metal_mfg_encode_at(
         if (!used_hybrid) {
             encode_mv_preparation(ctx, cb, inputs, false);
             encode_compute_frame(ctx, cb, inputs, t, out_tex);
+            prepared_mv = true;
         }
+        if (prepared_mv) commit_mv_history(ctx);
         ctx->stats.active_backend = used_hybrid ? METAL_MFG_BACKEND_HYBRID_MTLFX
                                                  : METAL_MFG_BACKEND_COMPUTE_WARP;
         ctx->stats.frames_generated += 1;
@@ -842,6 +897,7 @@ bool metal_mfg_encode_burst(
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
         maybe_auto_calibrate_mv(ctx, cb, inputs);
         bool used_hybrid = false;
+        bool prepared_mv = false;
 #if MFG_HAS_MTLFX
         if (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX &&
             inputs->motion_vectors != NULL && inputs->depth_curr != NULL &&
@@ -852,6 +908,7 @@ bool metal_mfg_encode_burst(
                 if (!used_hybrid) {
                     encode_mv_preparation(ctx, cb, inputs, false);
                     encode_compute_frame(ctx, cb, inputs, 0.5f, c0);
+                    prepared_mv = true;
                 }
             } else {
                 // x4 hierarchical midpoint chaining:
@@ -873,6 +930,7 @@ bool metal_mfg_encode_burst(
                     used_hybrid = encode_mtlfx_frame(ctx, cb, inputs, c1);
                     if (used_hybrid) {
                         encode_mv_preparation(ctx, cb, inputs, false);
+                        prepared_mv = true;
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         encode_interp_dispatch_ex(ctx, enc, inputs, color_prev, ctx->mtlfx_scratch,
                                                   0.5f, 0.5f, c0);
@@ -883,6 +941,7 @@ bool metal_mfg_encode_burst(
                 }
                 if (!used_hybrid) {
                     encode_mv_preparation(ctx, cb, inputs, false);
+                    prepared_mv = true;
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     for (uint32_t i = 0; i < out_count; ++i) {
                         float t = (float)(i + 1) / (float)eff_mult;
@@ -897,6 +956,7 @@ bool metal_mfg_encode_burst(
             // Prepare motion vector field ONCE per real frame, then synthesize all
             // (eff_mult - 1) frames in a single compute encoder.
             encode_mv_preparation(ctx, cb, inputs, false);
+            prepared_mv = true;
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             for (uint32_t i = 0; i < out_count; ++i) {
                 float t = (float)(i + 1) / (float)eff_mult;
@@ -904,6 +964,7 @@ bool metal_mfg_encode_burst(
             }
             [enc endEncoding];
         }
+        if (prepared_mv) commit_mv_history(ctx);
         ctx->stats.active_backend = used_hybrid ? METAL_MFG_BACKEND_HYBRID_MTLFX
                                                  : METAL_MFG_BACKEND_COMPUTE_WARP;
         ctx->stats.frames_generated += out_count;
@@ -928,9 +989,12 @@ bool metal_mfg_encode_extrapolate_at(
         id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_color;
         if (inputs->color_prev) maybe_auto_calibrate_mv(ctx, cb, inputs);
         encode_mv_preparation(ctx, cb, inputs, false);
+        encode_prepare_mv_prev_from_input(ctx, cb, inputs);
+        const bool use_mv_prev = (inputs->motion_vectors_prev != NULL) || ctx->has_mv_prev;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        encode_extrap_dispatch(ctx, enc, inputs, alpha, out_tex);
+        encode_extrap_dispatch(ctx, enc, inputs, alpha, use_mv_prev, out_tex);
         [enc endEncoding];
+        commit_mv_history(ctx);
         ctx->stats.active_backend = METAL_MFG_BACKEND_COMPUTE_WARP;
         ctx->stats.frames_generated += 1;
         return true;
@@ -956,12 +1020,16 @@ bool metal_mfg_encode_extrapolate_burst(
         // (eff_mult - 1) forward-extrapolated future frames (up to 9 for x10) in a
         // single compute encoder (< 1.0 ms @ 1080p on Apple M4 Max).
         encode_mv_preparation(ctx, cb, inputs, false);
+        encode_prepare_mv_prev_from_input(ctx, cb, inputs);
+        const bool use_mv_prev = (inputs->motion_vectors_prev != NULL) || ctx->has_mv_prev;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (uint32_t i = 0; i < out_count; ++i) {
             float alpha = (float)(i + 1) / (float)eff_mult;
-            encode_extrap_dispatch(ctx, enc, inputs, alpha, (__bridge id<MTLTexture>)out_textures[i]);
+            encode_extrap_dispatch(ctx, enc, inputs, alpha, use_mv_prev,
+                                   (__bridge id<MTLTexture>)out_textures[i]);
         }
         [enc endEncoding];
+        commit_mv_history(ctx);
         ctx->stats.active_backend = METAL_MFG_BACKEND_COMPUTE_WARP;
         ctx->stats.frames_generated += out_count;
         return true;

@@ -23,9 +23,9 @@ typedef enum MetalMfgMode {
 
 // Version of the public ABI/implementation shipped in this header.
 #define METAL_MFG_VERSION_MAJOR 0
-#define METAL_MFG_VERSION_MINOR 7
+#define METAL_MFG_VERSION_MINOR 8
 #define METAL_MFG_VERSION_PATCH 0
-#define METAL_MFG_VERSION_STRING "0.7.0"
+#define METAL_MFG_VERSION_STRING "0.8.0"
 #define METAL_MFG_MAX_MULTIPLIER 10
 
 // Default anti-ghosting strictness applied when ghosting_strictness <= 0.
@@ -61,6 +61,7 @@ typedef struct MetalMfgFrameInputs {
     void *depth_curr;         // id<MTLTexture> (optional; pass NULL if unavailable)
     void *motion_vectors;     // id<MTLTexture> (RG16F/RG32F: curr -> prev screen-space delta)
     void *depth_prev;         // id<MTLTexture> (optional v0.5: previous real frame depth for exact disocclusion rejection)
+    void *motion_vectors_prev; // id<MTLTexture> (optional v0.8: previous real frame MVs for 2nd-order acceleration; internal history used when NULL)
 } MetalMfgFrameInputs;
 
 typedef struct MetalMfgStats {

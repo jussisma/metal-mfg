@@ -3,7 +3,7 @@ CFLAGS := -O2 -Wall -Wextra -Werror -fobjc-arc -Iinclude
 FRAMEWORKS := -framework Foundation -framework Metal -framework QuartzCore -weak_framework MetalFX
 VIEWER_FRAMEWORKS := -framework AppKit -framework CoreGraphics -framework CoreText
 
-.PHONY: all test viewer clean
+.PHONY: all test viewer bench clean
 
 all: build/libmetal_mfg.dylib build/test_mfg_gpu
 
@@ -22,11 +22,17 @@ build/test_mfg_gpu: tests/test_mfg_gpu.m include/metal_mfg.h include/metal_mfg_p
 build/mfg_viewer: tools/mfg_viewer.m build/libmetal_mfg.dylib | build
 	$(CC) $(CFLAGS) tools/mfg_viewer.m -Lbuild -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) $(VIEWER_FRAMEWORKS) -o $@
 
+build/mfg_bench: tools/mfg_bench.m include/metal_mfg.h build/libmetal_mfg.dylib | build
+	$(CC) $(CFLAGS) tools/mfg_bench.m -Lbuild -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
+
 test: build/test_mfg_gpu
 	./build/test_mfg_gpu
 
 viewer: build/mfg_viewer
 	@echo "Built build/mfg_viewer — run ./build/mfg_viewer (keys 1-6 switch x1..x6)"
+
+bench: build/mfg_bench
+	./build/mfg_bench
 
 clean:
 	rm -rf build

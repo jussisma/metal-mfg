@@ -14,6 +14,8 @@ struct MfgParams {
     float mv_divergence_px;    // silhouette divergence threshold in pixels
     float photometric_floor;   // reserved (0 -> derived from ghosting_strictness)
     uint has_depth_prev;
+    uint has_mv_prev;          // v0.8: previous-frame prepared MV history is valid
+    float accel_damping;       // v0.8: damped 2nd-order acceleration strength (default 0.45)
 };
 
 struct MfgFlowParams {
@@ -41,6 +43,65 @@ struct MfgCalibParams {
 
 static inline float mfg_luma(float3 c) {
     return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+
+// ---------------------------------------------------------------------------
+// Jimenez / Filmic 5-tap optimized Catmull-Rom bicubic resampling.
+// Uses 5 hardware bilinear taps to evaluate the separable Catmull-Rom kernel
+// (3x3 merged grid with the four 4x4 corner taps omitted), renormalizes the
+// remaining weights, and anti-ringing clamps to the local tap min/max gamut so
+// sharpening never introduces halos, negative colors, or NaN values.
+// ---------------------------------------------------------------------------
+static inline float3 mfg_sample_bicubic5(
+    texture2d<float, access::sample> tex,
+    float2 uv
+) {
+    constexpr sampler s_lin(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 clamped_uv = clamp(uv, float2(0.0f), float2(1.0f));
+    float2 tex_size = float2(float(tex.get_width()), float(tex.get_height()));
+    float2 inv_size = float2(1.0f / tex_size.x, 1.0f / tex_size.y);
+    float2 sample_pos = clamped_uv * tex_size;
+    float2 tex_pos1 = floor(sample_pos - 0.5f) + 0.5f;
+    float2 f = sample_pos - tex_pos1;
+
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-6f));
+
+    float2 pos0 = (tex_pos1 - 1.0f) * inv_size;
+    float2 pos3 = (tex_pos1 + 2.0f) * inv_size;
+    float2 pos12 = (tex_pos1 + offset12) * inv_size;
+
+    // 5 bilinear taps on the 3x3 merged grid (corners omitted, weights renormalized).
+    float3 t_a = tex.sample(s_lin, float2(pos12.x, pos0.y)).rgb;
+    float3 t_b = tex.sample(s_lin, float2(pos0.x, pos12.y)).rgb;
+    float3 t_c = tex.sample(s_lin, float2(pos12.x, pos12.y)).rgb;
+    float3 t_d = tex.sample(s_lin, float2(pos3.x, pos12.y)).rgb;
+    float3 t_e = tex.sample(s_lin, float2(pos12.x, pos3.y)).rgb;
+
+    float wa = w12.x * w0.y;
+    float wb = w0.x * w12.y;
+    float wc = w12.x * w12.y;
+    float wd = w3.x * w12.y;
+    float we = w12.x * w3.y;
+    float wsum = wa + wb + wc + wd + we;
+
+    float3 center = t_c;
+    if (!(wsum > 1e-5f) || !isfinite(wsum)) return center;
+
+    float3 res = (t_a * wa + t_b * wb + t_c * wc + t_d * wd + t_e * we) / wsum;
+
+    // Local anti-ringing clamp against the sampled 5-tap neighbourhood gamut.
+    float3 cmin = min(min(min(t_a, t_b), min(t_c, t_d)), t_e);
+    float3 cmax = max(max(max(t_a, t_b), max(t_c, t_d)), t_e);
+    res = clamp(res, cmin, cmax);
+    res = max(res, float3(0.0f));
+    if (!isfinite(res.x) || !isfinite(res.y) || !isfinite(res.z)) return center;
+    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -687,7 +748,14 @@ kernel void mfg_interpolate_frame(
         }
 
         w_curr = mix(w_hard, p.t, soft);
-        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
+        float3 prev_out = c_prev.rgb;
+        float3 curr_out = c_curr.rgb;
+        if (soft > 0.9f) {
+            // v0.8: high-consistency interior samples upsample color_curr with
+            // 5-tap Catmull-Rom bicubic so high-frequency textures stay sharp.
+            curr_out = mfg_sample_bicubic5(color_curr, uv_curr_c);
+        }
+        result_rgb = mix(prev_out, curr_out, w_curr);
 
         // Disocclusion hole fill. Hard-selected sample first, then a bilateral fill
         // from the *same* side only (never an average across the occlusion edge).
@@ -748,6 +816,7 @@ kernel void mfg_extrapolate_frame(
     texture2d<float, access::write> out_color [[texture(3)]],
     texture2d<float, access::sample> depth_tex [[texture(4)]],
     texture2d<float, access::sample> depth_prev_tex [[texture(5)]],
+    texture2d<float, access::sample> mv_field_prev [[texture(6)]],
     constant MfgParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -783,9 +852,12 @@ kernel void mfg_extrapolate_frame(
     // re-project using the farthest-depth (background) neighbor MV instead of stretching
     // the foreground silhouette across the hole.
     bool hole_disoccluded = false;
-    float d_here = 0.0f;
+    bool found_bg = false;
+    float best_bg_d = 0.0f;
+    float3 bg_tap_color = float3(0.0f);
     if (has_depth) {
-        d_here = depth_tex.sample(nea, uv).x;
+        const float d_here = depth_tex.sample(nea, uv).x;
+        best_bg_d = d_here;
         const float2 uv_src_c = clamp(uv_src, float2(0.0f), float2(1.0f));
         const float d_src = depth_tex.sample(nea, uv_src_c).x;
         const float occ_thresh = max(0.005f, 0.035f * max(abs(d_here), abs(d_src)));
@@ -795,25 +867,72 @@ kernel void mfg_extrapolate_frame(
         const float mv_jump_px = length(mv_diff_px);
         if (src_is_much_closer && mv_jump_px > 2.0f) {
             hole_disoccluded = true;
-            // Find farthest-depth background neighbor in a 5x5 cross to recover clean bg MV.
-            float best_bg_d = d_here;
-            float2 best_bg_mv = mv0;
-            const int2 offs[8] = {
-                int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
-                int2(-4, 0), int2(4, 0), int2(0, -4), int2(0, 4)
-            };
-            for (int i = 0; i < 8; ++i) {
-                const float2 nuv = clamp(uv + float2(offs[i]) * inv_size, float2(0.0f), float2(1.0f));
+            // Multi-scale directional ray-march along the motion axis to reliably
+            // find the farthest-depth background surface across wide x10 holes
+            // (up to ~50 px): 6 exponentially spaced distances on both +/-mv_dir
+            // plus orthogonal +/-4 px probes.
+            const float2 px_size = float2(float(p.width), float(p.height));
+            float2 mv_px = mv * px_size;
+            if (length(mv_px) < 1e-3f) mv_px = mv0 * px_size;
+            const float mv_len = length(mv_px);
+            const float2 mv_dir = (mv_len > 1e-3f) ? (mv_px / mv_len) : float2(1.0f, 0.0f);
+            const float2 ortho = float2(-mv_dir.y, mv_dir.x);
+            const float ray_dists[6] = {2.0f, 4.0f, 8.0f, 16.0f, 28.0f, 44.0f};
+
+            float2 best_bg_mv = mv;
+            float best_bg_dist = 0.0f;
+            bg_tap_color = color_curr.sample(lin, clamp(uv, float2(0.0f), float2(1.0f))).rgb;
+
+            // 12 directional ray taps (+/- dir at 6 distances) + 2 orthogonal taps.
+            for (uint i = 0; i < 14u; ++i) {
+                float2 off_px;
+                if (i < 6u) {
+                    off_px = mv_dir * ray_dists[i];
+                } else if (i < 12u) {
+                    off_px = -mv_dir * ray_dists[i - 6u];
+                } else if (i == 12u) {
+                    off_px = ortho * 4.0f;
+                } else {
+                    off_px = -ortho * 4.0f;
+                }
+                const float2 nuv = clamp(uv + off_px * inv_size, float2(0.0f), float2(1.0f));
                 const float nd = depth_tex.sample(nea, nuv).x;
-                const bool farther = reversed_z ? (nd < best_bg_d) : (nd > best_bg_d);
-                if (farther) {
+                const bool farther = reversed_z ? (nd < best_bg_d - 1e-5f) : (nd > best_bg_d + 1e-5f);
+                const bool same_depth = abs(nd - best_bg_d) <= 1e-4f;
+                const float tap_dist = length(off_px);
+                // Prefer the farthest background depth; among equal-depth background
+                // taps, prefer the farthest tap from the silhouette so a foreground-
+                // dilated MV near the edge cannot win over a clean background MV.
+                const bool same_prefer_far = same_depth && (tap_dist > best_bg_dist + 0.5f);
+                if (farther || same_prefer_far) {
                     best_bg_d = nd;
+                    best_bg_dist = tap_dist;
                     best_bg_mv = mv_field.sample(nea, nuv).xy * p.mv_gain;
+                    bg_tap_color = color_curr.sample(lin, nuv).rgb;
+                    found_bg = true;
                 }
             }
             mv = best_bg_mv;
             uv_src = uv + alpha * mv;
         }
+    }
+
+    // v0.8: damped 2nd-order quadratic velocity extrapolation. When previous-frame
+    // prepared MVs are available, sample them at the previous-frame location of the
+    // same surface (uv_src + mv), compute a bounded acceleration only when the
+    // velocity direction is consistent (dot > 0, so cuts/reversals never overshoot),
+    // and refine the future displacement.
+    const float2 uv_src_base = uv + alpha * mv;
+    if (p.has_mv_prev != 0u) {
+        const float2 uv_prev_loc = clamp(uv_src_base + mv, float2(0.0f), float2(1.0f));
+        const float2 mv_prev = mv_field_prev.sample(lin, uv_prev_loc).xy * p.mv_gain;
+        float2 acc = float2(0.0f);
+        if (dot(mv, mv_prev) > 0.0f) {
+            const float2 acc_lim = 0.35f * abs(mv) + float2(1e-4f);
+            acc = clamp(mv - mv_prev, -acc_lim, acc_lim);
+        }
+        const float2 disp = alpha * mv + 0.5f * alpha * alpha * acc * p.accel_damping;
+        uv_src = uv + disp;
     }
 
     const bool oob = (uv_src.x < 0.0f || uv_src.x > 1.0f || uv_src.y < 0.0f || uv_src.y > 1.0f);
@@ -837,13 +956,53 @@ kernel void mfg_extrapolate_frame(
         const float feather = 1.0f - saturate(oob_dist * 3.5f) * 0.10f;
         rgb = acc * feather;
     } else {
-        rgb = color_curr.sample(lin, uv_src).rgb;
+        // 5-tap Catmull-Rom bicubic keeps high-frequency textures sharp.
+        rgb = mfg_sample_bicubic5(color_curr, uv_src);
         if (hole_disoccluded) {
-            // Refine disoccluded hole with background-biased depth bilateral fill.
-            const float d_src = has_depth ? depth_tex.sample(nea, uv_src).x : 0.0f;
-            float3 filled = mfg_bilateral_fill(color_curr, depth_tex, uv_src, inv_size,
+            // Background-biased depth bilateral fill + farthest background tap color.
+            const float2 uv_src_c = clamp(uv_src, float2(0.0f), float2(1.0f));
+            const float d_src = has_depth ? depth_tex.sample(nea, uv_src_c).x : 0.0f;
+            float3 filled = mfg_bilateral_fill(color_curr, depth_tex, uv_src_c, inv_size,
                                                rgb, d_src, has_depth, true, reversed_z);
             rgb = mix(rgb, filled, 0.75f);
+            if (found_bg) {
+                rgb = mix(rgb, bg_tap_color, 0.25f);
+            }
+            // 3x3 neighbourhood colour clamp restricted to background-depth taps so
+            // residual foreground contamination cannot survive across a wide hole.
+            const float ref_d = found_bg ? best_bg_d : d_src;
+            float3 nmin = float3(1e30f);
+            float3 nmax = float3(-1e30f);
+            bool any_valid = false;
+            if (found_bg) {
+                nmin = min(nmin, bg_tap_color);
+                nmax = max(nmax, bg_tap_color);
+                any_valid = true;
+            }
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const float2 tuv = clamp(uv_src_c + float2(float(dx), float(dy)) * inv_size,
+                                             float2(0.0f), float2(1.0f));
+                    bool use = true;
+                    if (has_depth) {
+                        const float dt = depth_tex.sample(nea, tuv).x;
+                        const float edge_t = max(0.005f, 0.035f * max(abs(dt), abs(ref_d)));
+                        const bool closer = reversed_z ? (dt > ref_d + edge_t)
+                                                       : (dt < ref_d - edge_t);
+                        if (closer) use = false;
+                    }
+                    if (use) {
+                        const float3 nc = color_curr.sample(lin, tuv).rgb;
+                        nmin = min(nmin, nc);
+                        nmax = max(nmax, nc);
+                        any_valid = true;
+                    }
+                }
+            }
+            if (any_valid) {
+                rgb = clamp(rgb, nmin, nmax);
+            }
+            rgb = max(rgb, float3(0.0f));
         } else if (p.has_depth_prev != 0u && has_depth) {
             // Subtle temporal-consistency check against color_prev to clamp single-texel
             // specular / silhouette spikes without introducing lag or ghosting.
