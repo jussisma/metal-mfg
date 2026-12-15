@@ -4,12 +4,16 @@ using namespace metal;
 struct MfgParams {
     uint width;
     uint height;
-    float t;            // Interpolation factor in (0, 1)
+    float t;                 // Interpolation factor in (0, 1)
     float mv_scale_x;
     float mv_scale_y;
     uint has_depth;
     uint reversed_z;
     uint _pad;
+    float ghosting_strictness; // [0, 1] anti-ghosting aggressiveness
+    float mv_divergence_px;    // silhouette divergence threshold in pixels
+    float photometric_floor;   // reserved (0 -> derived from ghosting_strictness)
+    uint _pad2;
 };
 
 struct MfgFlowParams {
@@ -21,6 +25,18 @@ struct MfgFlowParams {
     uint coarse_h;
     uint match_w;
     uint match_h;
+};
+
+// MV convention probe parameters (see mfg_calib_probe).
+struct MfgCalibParams {
+    uint full_w;
+    uint full_h;
+    uint grid_w;
+    uint grid_h;
+    uint stride;
+    uint groups_x;
+    uint _pad0;
+    uint _pad1;
 };
 
 static inline float mfg_luma(float3 c) {
@@ -269,6 +285,76 @@ kernel void mfg_flow_upsample_full(
 }
 
 // ---------------------------------------------------------------------------
+// Engine-agnostic motion-vector convention probe.
+//
+// Engines disagree about (a) the sign convention of the screen-space motion vector
+// (prev->curr vs curr->prev), (b) the Y axis direction (top-left vs bottom-left
+// origin) and (c) the unit (normalized UV vs pixels). Instead of asking the game to
+// describe its convention, we measure it: for a strided grid of pixels we warp the
+// previous frame with the raw motion vector scaled by each of the 8 candidate
+// conventions and keep the one with the lowest mean photometric error against the
+// current frame.
+//
+// candidate index bits: 0 = sign_x (0 -> -1, 1 -> +1)
+//                       1 = sign_y (0 -> -1, 1 -> +1)
+//                       2 = unit    (0 -> UV 1.0, 1 -> pixels 1/W, 1/H)
+//
+// One probe dispatch costs ~0.02 ms @ 1080p on an M4 Max because only every 4th
+// pixel is sampled and the samples are accumulated per threadgroup before a single
+// 8-float partial is written per group (no atomics, no extra reduction pass).
+// ---------------------------------------------------------------------------
+kernel void mfg_calib_probe(
+    texture2d<float, access::sample> color_prev [[texture(0)]],
+    texture2d<float, access::sample> color_curr [[texture(1)]],
+    texture2d<float, access::sample> mv_tex [[texture(2)]],
+    constant MfgCalibParams &p [[buffer(0)]],
+    device float *partials [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint ti [[thread_index_in_threadgroup]]
+) {
+    constexpr uint TG = 256u;
+    threadgroup float tg[8u * TG];
+
+    constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    float err[8];
+    for (uint c = 0; c < 8u; ++c) err[c] = 0.0f;
+
+    if (gid.x < p.grid_w && gid.y < p.grid_h) {
+        float2 inv_full = float2(1.0f / float(p.full_w), 1.0f / float(p.full_h));
+        float2 uv = (float2(gid * p.stride) + 0.5f) * inv_full;
+        float3 cur = color_curr.sample(nea, uv).rgb;
+        float2 raw = mv_tex.sample(nea, uv).xy;
+
+        constexpr float sign_of[2] = {-1.0f, 1.0f};
+
+        // Candidate 0..3: normalized-UV unit. Candidate 4..7: pixel unit.
+        for (uint c = 0; c < 8u; ++c) {
+            float ox = sign_of[(c >> 0u) & 1u];
+            float oy = sign_of[(c >> 1u) & 1u];
+            float2 scale = ((c >> 2u) & 1u) ? inv_full : float2(1.0f);
+            float2 uv_p = clamp(uv + raw * scale * float2(ox, oy), float2(0.0f), float2(1.0f));
+            float3 pr = color_prev.sample(lin, uv_p).rgb;
+            float3 d = abs(pr - cur);
+            err[c] = dot(d, float3(0.299f, 0.587f, 0.114f)) +
+                     0.5f * max(max(d.r, d.g), d.b);
+        }
+    }
+
+    for (uint c = 0; c < 8u; ++c) tg[c * TG + ti] = err[c];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ti < 8u) {
+        float sum = 0.0f;
+        for (uint k = 0; k < TG; ++k) sum += tg[ti * TG + k];
+        partials[((uint)(tgid.y * p.groups_x + tgid.x)) * 8u + ti] = sum;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stage 1: Depth-edge-aware motion vector dilation & midpoint field.
 // ---------------------------------------------------------------------------
 kernel void mfg_prepare_mv(
@@ -284,8 +370,12 @@ kernel void mfg_prepare_mv(
     float2 inv_size = float2(1.0f / float(p.width), 1.0f / float(p.height));
     float2 uv = (float2(gid) + 0.5f) * inv_size;
 
-    float2 best_mv = mv_tex.sample(s, uv).xy;
+    float2 center_mv = mv_tex.sample(s, uv).xy;
+    float2 best_mv = center_mv;
     float depth_edge = 0.0f;
+    float max_div_px = 0.0f;
+    float2 scale = float2(p.mv_scale_x, p.mv_scale_y);
+    float2 mv_px = float2(float(p.width), float(p.height));
 
     if (p.has_depth != 0u) {
         float center_d = depth_tex.sample(s, uv).x;
@@ -311,10 +401,24 @@ kernel void mfg_prepare_mv(
         depth_edge = saturate(smoothstep(0.015f, 0.12f, max_rel_diff));
     }
 
+    // Silhouette detection without depth: 3x3 motion-vector divergence against the
+    // dilated field, evaluated once per real frame and cached in .w so the cost per
+    // interpolated frame stays flat.
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float2 nuv = clamp(uv + float2(float(dx), float(dy)) * inv_size,
+                               float2(0.0f), float2(1.0f));
+            float2 nmv = mv_tex.sample(s, nuv).xy;
+            float2 duv = (best_mv - nmv) * scale;
+            max_div_px = max(max_div_px, length(duv * mv_px));
+        }
+    }
+
     out_mv.write(float4(best_mv.x * p.mv_scale_x,
                         best_mv.y * p.mv_scale_y,
                         depth_edge,
-                        0.0f), gid);
+                        min(max_div_px, 1024.0f)), gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -371,9 +475,25 @@ static inline float3 mfg_bilateral_fill(
 }
 
 // Stage 2: Bidirectional motion-compensated frame synthesis at arbitrary t in (0, 1).
-// Supports x2 (t=0.5), x3 (1/3, 2/3), x4 (1/4..3/4), x6 (1/6..5/6).
-// Adds bidirectional motion-vector consistency, foreground/background depth
-// disocclusion classification and bilateral edge-preserving hole filling.
+//
+// Anti-ghosting model (v0.4):
+//   * Every output pixel has two candidate warped samples: c_prev (previous real
+//     frame, warped forward by t * mv) and c_curr (current real frame, warped
+//     backward by (1 - t) * mv).
+//   * A soft temporal blend mix(c_prev, c_curr, t) is only legal where the two
+//     samples agree photometrically AND the motion field is locally continuous.
+//     Everywhere else we hard-select a single sample: blending 50/50 there is what
+//     produces the double-silhouette "ghosting" artifact.
+//   * Which sample wins is decided by depth occlusion order (an exposed background
+//     only exists in the current frame; a pixel that the current frame's foreground
+//     just covered only exists in the previous frame) and, when no depth is
+//     available or the pixel is not on a depth edge, by temporal proximity
+//     (t < 0.5 ? c_prev : c_curr).
+//   * A hard-selection guard is also armed by high motion-vector divergence inside
+//     a 3x3 window, which detects silhouette edges even without depth.
+//   * The transition between the hard-selected sample and the soft blend is a
+//     smoothstep over the photometric consistency itself, so edges stay bilateral
+//     (no halos) while the disoccluded interior never mixes two surfaces.
 kernel void mfg_interpolate_frame(
     texture2d<float, access::sample> color_prev [[texture(0)]],
     texture2d<float, access::sample> color_curr [[texture(1)]],
@@ -410,44 +530,59 @@ kernel void mfg_interpolate_frame(
     float4 c_prev = color_prev.sample(lin, uv_prev_c);
     float4 c_curr = color_curr.sample(lin, uv_curr_c);
 
-    // Photometric consistency check.
+    // ------------------------------------------------------------------
+    // 1) Silhouette guard: local motion-vector divergence (pixels), cached in the
+    //    prepared field's .w by mfg_prepare_mv (once per real frame). Two surfaces
+    //    moving differently inside one 3x3 window means we are on a silhouette,
+    //    exactly where double-imaging is most visible.
+    // ------------------------------------------------------------------
+    float mv_div_px = max(mv_s0.w, mv_s1.w);
+    float div_thresh = max(0.25f, p.mv_divergence_px);
+    float mv_guard = smoothstep(div_thresh, div_thresh * 2.5f, mv_div_px);
+
+    // ------------------------------------------------------------------
+    // 2) Photometric consistency after bidirectional warp.
+    //    residual in luma + 0.5 * max channel (captures chroma-only mismatches).
+    // ------------------------------------------------------------------
     float3 diff = abs(c_prev.rgb - c_curr.rgb);
-    float luma_diff = dot(diff, float3(0.299f, 0.587f, 0.114f));
-    float disocc = smoothstep(0.18f, 0.45f, luma_diff);
+    float residual = dot(diff, float3(0.299f, 0.587f, 0.114f)) +
+                     0.5f * max(max(diff.r, diff.g), diff.b);
 
-    // Bidirectional motion consistency: compare midpoint flow against flow at the
-    // previous-frame warped site; divergence flags motion boundaries / holes.
-    float mv_inconsistency = 0.0f;
-    if (disocc <= 0.004f && (depth_edge > 0.02f || p.has_depth == 0u)) {
-        float2 mv_at_prev = mv_field.sample(lin, uv_prev_c).xy;
-        float2 mv_px = float2(float(p.width), float(p.height));
-        float fb_err_px = length((mv - mv_at_prev) * mv_px);
-        mv_inconsistency = saturate(fb_err_px / 12.0f);
-        // Combined confidence: motion divergence only flags a hole when the
-        // photometric residual is also non-trivial (e.g. textured silhouettes).
-        float disocc_mv = smoothstep(0.85f, 0.99f, mv_inconsistency) *
-                          smoothstep(0.14f, 0.24f, luma_diff) * 0.8f;
-        disocc = max(disocc, disocc_mv);
-    }
+    float strict = clamp(p.ghosting_strictness, 0.0f, 1.0f);
+    float lo = mix(0.100f, 0.030f, strict); // consistent below lo
+    float hi = mix(0.300f, 0.090f, strict); // unreliable above hi
+    float inconsistency = smoothstep(lo, hi, residual);
+    float consistency = 1.0f - inconsistency;
 
+    // Only where consistency survives both the photometric test and the silhouette
+    // guard is a soft temporal blend allowed. `soft` is a smooth (bilateral) gate,
+    // not a 50/50 fallback: soft == 0 means exactly one warp source is used.
+    float guard = max(mv_guard, 0.75f * depth_edge);
+    float soft = smoothstep(0.30f, 0.95f, consistency * (1.0f - guard));
+
+    float3 result_rgb;
     float w_curr = p.t;
-    float3 result_rgb = c_prev.rgb;
 
     if (oob_prev && !oob_curr) {
+        // Previous sample does not exist -> current frame is the only truth.
         w_curr = 1.0f;
-        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
+        result_rgb = c_curr.rgb;
     } else if (oob_curr && !oob_prev) {
         w_curr = 0.0f;
-        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
-    } else if (disocc > 0.004f) {
+        result_rgb = c_prev.rgb;
+    } else {
         bool has_depth = p.has_depth != 0u;
         bool reversed_z = p.reversed_z != 0u;
 
-        // Foreground/background depth disocclusion classification around curr site.
-        bool curr_is_bg_edge = false;
-        bool curr_is_fg_edge = false;
+        // Foreground/background disocclusion classification around the curr site.
+        // Only needed where the photometric test already flagged a hole: consistent
+        // pixels keep the plain temporal blend, so we skip 8 depth taps there.
+        bool curr_is_bg_edge = false; // this pixel is background exposed now
+        bool curr_is_fg_edge = false; // this pixel is foreground that just covered bg
         float d_curr = 0.0f;
-        if (has_depth) {
+        bool depth_ready = false;
+        if (has_depth && soft < 0.995f) {
+            depth_ready = true;
             d_curr = depth_tex.sample(nea, uv_curr_c).x;
             float d_near = d_curr;
             float d_far = d_curr;
@@ -475,37 +610,40 @@ kernel void mfg_interpolate_frame(
             curr_is_fg_edge = has_farther_neighbor && !has_closer_neighbor;
         }
 
-        // Exposed background behind a foreground silhouette is only valid in the
-        // current frame -> always source the hole fill from the current side.
-        float hard_side = (p.t >= 0.5f) ? 1.0f : 0.0f;
-        if (curr_is_bg_edge) hard_side = 1.0f;
-        float blend = disocc * 0.85f;
-        w_curr = mix(p.t, hard_side, blend);
-        float3 base = mix(c_prev.rgb, c_curr.rgb, w_curr);
+        // Hard selection: depth occlusion order when the pixel sits on a depth
+        // discontinuity (an exposed background exists only in the current frame, a
+        // freshly covered background only in the previous one), temporal proximity
+        // everywhere else. The temporally closer frame is the statistically better
+        // guess inside an ambiguous occlusion band: the true surface boundary sits at
+        // prev + t * (curr - prev), so the closer frame is right for (1 - t) of it.
+        float w_hard = (p.t < 0.5f) ? 0.0f : 1.0f;
+        if (has_depth) {
+            if (curr_is_bg_edge) {
+                w_hard = 1.0f;
+            } else if (curr_is_fg_edge) {
+                w_hard = 0.0f;
+            }
+        }
 
-        bool use_curr_side = (curr_is_bg_edge || hard_side > 0.5f);
-        bool fill_bg = curr_is_bg_edge;
-        float3 filled;
-        if (curr_is_bg_edge || curr_is_fg_edge) {
+        w_curr = mix(w_hard, p.t, soft);
+        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
+
+        // Disocclusion hole fill. Hard-selected sample first, then a bilateral fill
+        // from the *same* side only (never an average across the occlusion edge).
+        float hole = inconsistency * max(mv_guard, max(depth_edge, 0.35f * inconsistency));
+        if (hole > 0.002f) {
+            bool use_curr_side = (w_curr >= 0.5f);
+            bool fill_bg = curr_is_bg_edge;
+            float3 filled;
             if (use_curr_side) {
                 filled = mfg_bilateral_fill(color_curr, depth_tex, uv_curr_c, inv_size,
-                                            c_curr.rgb, d_curr, has_depth, fill_bg, reversed_z);
+                                            c_curr.rgb, d_curr, depth_ready, fill_bg, reversed_z);
             } else {
                 filled = mfg_bilateral_fill(color_prev, depth_tex, uv_prev_c, inv_size,
-                                            c_prev.rgb, d_curr, has_depth, fill_bg, reversed_z);
+                                            c_prev.rgb, 0.0f, false, false, reversed_z);
             }
-        } else if (use_curr_side) {
-            filled = mfg_bilateral_fill(color_curr, depth_tex, uv_curr_c, inv_size,
-                                        c_curr.rgb, d_curr, has_depth, fill_bg, reversed_z);
-        } else {
-            filled = mfg_bilateral_fill(color_prev, depth_tex, uv_prev_c, inv_size,
-                                        c_prev.rgb, 0.0f, false, false, reversed_z);
+            result_rgb = mix(result_rgb, filled, saturate(hole * 0.85f));
         }
-        float inpaint_mix = saturate(blend * smoothstep(0.12f, 0.65f, depth_edge) *
-                                     mix(0.85f, 1.10f, mv_inconsistency));
-        result_rgb = mix(base, filled, inpaint_mix);
-    } else {
-        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
     }
 
     out_color.write(float4(result_rgb, 1.0f), gid);

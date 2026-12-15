@@ -24,7 +24,22 @@ typedef struct MfgParams {
     uint32_t has_depth;
     uint32_t reversed_z;
     uint32_t _pad;
+    float ghosting_strictness;
+    float mv_divergence_px;
+    float photometric_floor;
+    uint32_t _pad2;
 } MfgParams;
+
+typedef struct MfgCalibParams {
+    uint32_t full_w;
+    uint32_t full_h;
+    uint32_t grid_w;
+    uint32_t grid_h;
+    uint32_t stride;
+    uint32_t groups_x;
+    uint32_t _pad0;
+    uint32_t _pad1;
+} MfgCalibParams;
 
 typedef struct MfgFlowParams {
     uint32_t full_w;
@@ -46,7 +61,10 @@ struct MetalMfgContext {
     id<MTLComputePipelineState> pso_flow_match_coarse;
     id<MTLComputePipelineState> pso_flow_match_fine;
     id<MTLComputePipelineState> pso_flow_upsample;
+    id<MTLComputePipelineState> pso_calib_probe;
     id<MTLTexture> mv_prepared;
+    bool mv_calibrated;
+    bool mv_calibration_attempted;
 
     // Optical-flow fallback textures (motion_vectors == NULL).
     id<MTLTexture> luma_prev_half;
@@ -132,9 +150,10 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
             @"mfg_flow_match_coarse",
             @"mfg_flow_match_fine",
             @"mfg_flow_upsample_full",
+            @"mfg_calib_probe",
         ];
-        id<MTLFunction> fns[7] = {nil};
-        id<MTLComputePipelineState> psos[7] = {nil};
+        id<MTLFunction> fns[8] = {nil};
+        id<MTLComputePipelineState> psos[8] = {nil};
         for (NSUInteger i = 0; i < fn_names.count; ++i) {
             fns[i] = [lib newFunctionWithName:fn_names[i]];
             if (!fns[i]) {
@@ -149,7 +168,8 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
             }
         }
 
-        // RGBA16F: xy = prepared motion vector, z = depth-edge discontinuity mask, w = reserved
+        // RGBA16F: xy = prepared motion vector, z = depth-edge discontinuity mask,
+        // w = local 3x3 motion-vector divergence in pixels (silhouette guard)
         id<MTLTexture> mv_prepared = mfg_make_private_texture(device, config->width, config->height,
                                                               MTLPixelFormatRGBA16Float);
         if (!mv_prepared) return NULL;
@@ -182,6 +202,7 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         ctx->pso_flow_match_coarse = psos[4];
         ctx->pso_flow_match_fine = psos[5];
         ctx->pso_flow_upsample = psos[6];
+        ctx->pso_calib_probe = psos[7];
         ctx->mv_prepared = mv_prepared;
         ctx->luma_prev_half = luma_prev_half;
         ctx->luma_curr_half = luma_curr_half;
@@ -199,6 +220,8 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         ctx->config = *config;
         ctx->stats.active_multiplier = config->multiplier;
         ctx->stats.active_backend = METAL_MFG_BACKEND_COMPUTE_WARP;
+        ctx->stats.mv_scale_x = config->mv_scale_x == 0.0f ? 1.0f : config->mv_scale_x;
+        ctx->stats.mv_scale_y = config->mv_scale_y == 0.0f ? 1.0f : config->mv_scale_y;
         return ctx;
     }
 }
@@ -224,6 +247,7 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
         ctx->pso_flow_luma_coarse = nil;
         ctx->pso_flow_luma_half = nil;
         ctx->pso_interpolate = nil;
+        ctx->pso_calib_probe = nil;
         ctx->pso_prepare_mv = nil;
         ctx->device = nil;
         free(ctx);
@@ -231,6 +255,9 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
 }
 
 static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFrameInputs *inputs, float t) {
+    float strict = ctx->config.ghosting_strictness;
+    if (!(strict > 0.0f)) strict = METAL_MFG_DEFAULT_GHOSTING_STRICTNESS;
+    if (strict > 1.0f) strict = 1.0f;
     MfgParams params = {
         .width = ctx->config.width,
         .height = ctx->config.height,
@@ -240,6 +267,10 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .has_depth = inputs->depth_curr != NULL ? 1u : 0u,
         .reversed_z = ctx->config.reversed_z ? 1u : 0u,
         ._pad = 0u,
+        .ghosting_strictness = strict,
+        .mv_divergence_px = METAL_MFG_DEFAULT_MV_DIVERGENCE_PX,
+        .photometric_floor = 0.0f,
+        ._pad2 = 0u,
     };
     return params;
 }
@@ -400,6 +431,130 @@ static void encode_compute_frame(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     encode_interp_dispatch(ctx, enc, inputs, t, out_color);
     [enc endEncoding];
+}
+
+// ---------------------------------------------------------------------------
+// MV convention auto-calibration.
+//
+// Candidate index layout (shared with mfg_calib_probe):
+//   bit 0: sign_x negative -> 0, positive -> 1
+//   bit 1: sign_y negative -> 0, positive -> 1
+//   bit 2: unit normalized UV -> 0, pixels (1/W, 1/H) -> 1
+// ---------------------------------------------------------------------------
+static void mfg_calib_candidate(int idx, uint32_t w, uint32_t h, float *out_sx, float *out_sy) {
+    float sign_x = (idx & 1) ? 1.0f : -1.0f;
+    float sign_y = (idx & 2) ? 1.0f : -1.0f;
+    if (idx & 4) {
+        *out_sx = sign_x / (float)w;
+        *out_sy = sign_y / (float)h;
+    } else {
+        *out_sx = sign_x;
+        *out_sy = sign_y;
+    }
+}
+
+bool metal_mfg_calibrate_mv(
+    MetalMfgContext *ctx,
+    void *mtl_queue,
+    const MetalMfgFrameInputs *inputs,
+    float *out_scale_x,
+    float *out_scale_y
+) {
+    if (!ctx || !mtl_queue || !inputs) return false;
+    if (!inputs->color_prev || !inputs->color_curr || !inputs->motion_vectors) return false;
+
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)mtl_queue;
+        const uint32_t stride = 4u;
+        uint32_t grid_w = (ctx->config.width + stride - 1u) / stride;
+        uint32_t grid_h = (ctx->config.height + stride - 1u) / stride;
+        uint32_t groups_x = (grid_w + 15u) / 16u;
+        uint32_t groups_y = (grid_h + 15u) / 16u;
+        if (groups_x == 0 || groups_y == 0) return false;
+        NSUInteger group_count = (NSUInteger)groups_x * (NSUInteger)groups_y;
+        NSUInteger partial_count = group_count * 8u;
+
+        id<MTLBuffer> partials =
+            [ctx->device newBufferWithLength:partial_count * sizeof(float)
+                                     options:MTLResourceStorageModeShared];
+        if (!partials) return false;
+
+        MfgCalibParams cp = {
+            .full_w = ctx->config.width,
+            .full_h = ctx->config.height,
+            .grid_w = grid_w,
+            .grid_h = grid_h,
+            .stride = stride,
+            .groups_x = groups_x,
+            ._pad0 = 0u,
+            ._pad1 = 0u,
+        };
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_calib_probe];
+        [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
+        [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
+        [enc setTexture:(__bridge id<MTLTexture>)inputs->motion_vectors atIndex:2];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+        [enc setBuffer:partials offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(grid_w, grid_h, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+
+        double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        const float *raw = (const float *)partials.contents;
+        if (!raw) return false;
+
+        float err[8] = {0};
+        for (NSUInteger g = 0; g < group_count; ++g) {
+            for (int c = 0; c < 8; ++c) err[c] += raw[g * 8u + (NSUInteger)c];
+        }
+        // Normalize to a mean per-sample photometric error in [0, 1.25].
+        float inv_samples = 1.0f / (float)(grid_w * grid_h);
+        for (int c = 0; c < 8; ++c) err[c] *= inv_samples;
+        int best = 0;
+        for (int c = 1; c < 8; ++c) {
+            if (err[c] < err[best]) best = c;
+        }
+        float scale_x = 1.0f, scale_y = 1.0f;
+        mfg_calib_candidate(best, ctx->config.width, ctx->config.height, &scale_x, &scale_y);
+
+        ctx->config.mv_scale_x = scale_x;
+        ctx->config.mv_scale_y = scale_y;
+        ctx->mv_calibrated = true;
+        ctx->mv_calibration_attempted = true;
+
+        ctx->stats.mv_calibrated = true;
+        ctx->stats.mv_calibration_probes += 1u;
+        ctx->stats.mv_scale_x = scale_x;
+        ctx->stats.mv_scale_y = scale_y;
+        ctx->stats.last_calibration_ms = gpu_ms;
+        for (int c = 0; c < 8; ++c) ctx->stats.mv_calib_error[c] = err[c];
+        if (out_scale_x) *out_scale_x = scale_x;
+        if (out_scale_y) *out_scale_y = scale_y;
+        return true;
+    }
+}
+
+// One-shot auto-calibration on the first encode when cfg.auto_calibrate_mv is set.
+// Runs on a private command buffer from the same queue (blocking once), so the
+// subsequent interpolation dispatch in the caller's command buffer already sees the
+// locked mv_scale_x / mv_scale_y.
+static void maybe_auto_calibrate_mv(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs
+) {
+    if (ctx->mv_calibrated || ctx->mv_calibration_attempted) return;
+    if (!ctx->config.auto_calibrate_mv) return;
+    if (!inputs->motion_vectors) return;
+    id<MTLCommandQueue> queue = cb.commandQueue;
+    if (!queue) return;
+    ctx->mv_calibration_attempted = true; // probe at most once, even if it fails
+    metal_mfg_calibrate_mv(ctx, (__bridge void *)queue, inputs, NULL, NULL);
 }
 
 #if MFG_HAS_MTLFX
@@ -570,6 +725,7 @@ bool metal_mfg_encode_at(
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
         id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_color;
+        maybe_auto_calibrate_mv(ctx, cb, inputs);
         bool used_hybrid = false;
         bool want_hybrid = (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX) &&
                            inputs->motion_vectors != NULL && inputs->depth_curr != NULL &&
@@ -604,6 +760,7 @@ bool metal_mfg_encode_burst(
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
+        maybe_auto_calibrate_mv(ctx, cb, inputs);
         bool used_hybrid = false;
 #if MFG_HAS_MTLFX
         if (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX &&

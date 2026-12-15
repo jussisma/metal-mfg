@@ -68,6 +68,123 @@ static void render_synthetic_frame(
     }
 }
 
+// High-contrast silhouette scene for the anti-ghosting regression: a near-white
+// foreground slab moves +60 px in X per real frame over a static textured background.
+// The previous frame therefore shows the occluder in the strip the current frame has
+// already vacated, which is exactly where a 50/50 disocclusion blend double-images.
+#define SIL_X0 600.0f
+#define SIL_Y0 300.0f
+#define SIL_BW 240.0f
+#define SIL_BH 200.0f
+#define SIL_DX 60.0f
+
+static void render_silhouette_scene(
+    uint8_t *rgba,
+    float *depth,
+    float *mv_rg, // only populated when non-NULL (curr -> prev UV delta)
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    float box_x0 = SIL_X0 + t * SIL_DX;
+    float box_y0 = SIL_Y0;
+
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = (size_t)y * w + x;
+            bool in_box = (x >= box_x0 && x < box_x0 + SIL_BW &&
+                           y >= box_y0 && y < box_y0 + SIL_BH);
+            float r, g, b, d, mvx, mvy;
+            if (in_box) {
+                float lx = ((float)x - box_x0) / SIL_BW;
+                float ly = ((float)y - box_y0) / SIL_BH;
+                // Very bright, low-frequency shading: high contrast against the bg.
+                r = 0.94f + 0.04f * sinf(lx * 9.0f);
+                g = 0.93f + 0.04f * cosf(ly * 7.0f);
+                b = 0.88f + 0.04f * sinf((lx + ly) * 6.0f);
+                d = 0.90f; // reversed-Z: closest
+                mvx = -SIL_DX / (float)w;
+                mvy = 0.0f;
+            } else {
+                float wave = 0.5f + 0.5f * sinf((float)x * 0.041f) * cosf((float)y * 0.037f);
+                r = 0.10f + 0.30f * wave;
+                g = 0.14f + 0.34f * (0.5f + 0.5f * sinf((float)y * 0.023f));
+                b = 0.22f + 0.30f * wave;
+                d = 0.10f; // reversed-Z: far background
+                mvx = 0.0f;
+                mvy = 0.0f;
+            }
+            rgba[idx * 4 + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx * 4 + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx * 4 + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx * 4 + 3] = 255;
+            if (depth) depth[idx] = d;
+            if (mv_rg) {
+                mv_rg[idx * 2 + 0] = mvx;
+                mv_rg[idx * 2 + 1] = mvy;
+            }
+        }
+    }
+}
+
+static double compute_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h);
+
+typedef void (*MfgSceneFn)(uint8_t *, float *, float *, uint32_t, uint32_t, float);
+
+typedef struct MfgBenchResult {
+    double gpu_ms;
+    double avg_psnr;
+    double min_psnr;
+    bool ok;
+} MfgBenchResult;
+
+// Warm up once, time 3 bursts, then score every generated frame against the
+// analytically rendered ground truth at its exact t.
+static MfgBenchResult mfg_bench_burst(
+    MetalMfgContext *ctx,
+    id<MTLCommandQueue> queue,
+    const MetalMfgFrameInputs *inputs,
+    uint32_t M,
+    MfgSceneFn gt_fn,
+    uint32_t w,
+    uint32_t h,
+    void *const *out_ptrs,
+    uint8_t *out_cpu,
+    uint8_t *gt_cpu
+) {
+    MfgBenchResult r = {0};
+    uint32_t gen = M - 1;
+    id<MTLCommandBuffer> warm = [queue commandBuffer];
+    if (!metal_mfg_encode_burst(ctx, (__bridge void *)warm, inputs, out_ptrs, gen)) return r;
+    [warm commit];
+    [warm waitUntilCompleted];
+
+    r.gpu_ms = 1e9;
+    for (int rep = 0; rep < 3; ++rep) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!metal_mfg_encode_burst(ctx, (__bridge void *)cb, inputs, out_ptrs, gen)) return r;
+        [cb commit];
+        [cb waitUntilCompleted];
+        double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        if (ms < r.gpu_ms) r.gpu_ms = ms;
+    }
+
+    MTLRegion region = MTLRegionMake2D(0, 0, w, h);
+    r.min_psnr = 999.0;
+    for (uint32_t i = 0; i < gen; ++i) {
+        float t = (float)(i + 1) / (float)M;
+        gt_fn(gt_cpu, NULL, NULL, w, h, t);
+        id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_ptrs[i];
+        [out_tex getBytes:out_cpu bytesPerRow:w * 4 fromRegion:region mipmapLevel:0];
+        double psnr = compute_psnr(out_cpu, gt_cpu, w, h);
+        r.avg_psnr += psnr;
+        if (psnr < r.min_psnr) r.min_psnr = psnr;
+    }
+    r.avg_psnr /= (double)gen;
+    r.ok = true;
+    return r;
+}
+
 static double compute_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h) {
     // Evaluate interior (avoid 32px screen-border disocclusion)
     double mse = 0.0;
@@ -138,7 +255,7 @@ int main(void) {
             fprintf(stderr, "No Metal device available\n");
             return 1;
         }
-        printf("GPU: %s\n", device.name.UTF8String);
+        printf("metal-mfg %s | GPU: %s\n", METAL_MFG_VERSION_STRING, device.name.UTF8String);
 
         const uint32_t W = 1920, H = 1080;
         id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -429,6 +546,313 @@ int main(void) {
             } else {
                 printf("  hybrid MTLFX: skipped (requires macOS 26+)\n");
             }
+        }
+
+        // ---- MV convention auto-calibration (inverted sign + pixel units) ----
+        {
+            // The engine feeds (+dx, -dy) in *pixels*, while the truth used by
+            // render_synthetic_frame is (-dx/W, -dy/H) in normalized UV. An
+            // uncalibrated context interprets those numbers as UV deltas and warps
+            // to the wrong hemisphere.
+            float *mv_bad_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            for (size_t i = 0; i < (size_t)W * H; ++i) {
+                mv_bad_cpu[i * 2 + 0] = -mv_cpu[i * 2 + 0] * (float)W;
+                mv_bad_cpu[i * 2 + 1] = mv_cpu[i * 2 + 1] * (float)H;
+            }
+            id<MTLTexture> tex_mv_bad = [device newTextureWithDescriptor:mv_desc];
+            [tex_mv_bad replaceRegion:region
+                          mipmapLevel:0
+                            withBytes:mv_bad_cpu
+                          bytesPerRow:W * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs bad_inputs = {
+                .color_prev = (__bridge void *)tex_prev,
+                .color_curr = (__bridge void *)tex_curr,
+                .depth_curr = (__bridge void *)tex_depth,
+                .motion_vectors = (__bridge void *)tex_mv_bad,
+            };
+
+            MetalMfgConfig ccfg = {
+                .width = W,
+                .height = H,
+                .multiplier = 4,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+                .auto_calibrate_mv = false,
+            };
+
+            id<MTLTexture> couts[5];
+            void *cout_ptrs[5];
+            for (uint32_t i = 0; i < 5; ++i) {
+                couts[i] = [device newTextureWithDescriptor:rgba_desc];
+                cout_ptrs[i] = (__bridge void *)couts[i];
+            }
+
+            MetalMfgContext *ctx = metal_mfg_create((__bridge void *)device, &ccfg);
+            if (!ctx) {
+                fprintf(stderr, "FAIL: calibration context create failed\n");
+                return 25;
+            }
+            MfgBenchResult uncal = mfg_bench_burst(ctx, queue, &bad_inputs, 4,
+                                                   render_synthetic_frame, W, H,
+                                                   cout_ptrs, out_cpu, gt_cpu);
+            metal_mfg_destroy(ctx);
+            if (!uncal.ok || uncal.avg_psnr > 30.0) {
+                fprintf(stderr, "FAIL: uncalibrated MVs should be clearly broken (avg_PSNR=%.2f)\n",
+                        uncal.avg_psnr);
+                return 26;
+            }
+
+            // Explicit calibration must recover the exact sign and unit.
+            ctx = metal_mfg_create((__bridge void *)device, &ccfg);
+            if (!ctx) {
+                fprintf(stderr, "FAIL: calibration context create failed\n");
+                return 27;
+            }
+            float sx = 0.0f, sy = 0.0f;
+            if (!metal_mfg_calibrate_mv(ctx, (__bridge void *)queue, &bad_inputs, &sx, &sy)) {
+                fprintf(stderr, "FAIL: metal_mfg_calibrate_mv returned false\n");
+                return 28;
+            }
+            const float expect_sx = -1.0f / (float)W;
+            const float expect_sy = 1.0f / (float)H;
+            if (fabsf(sx - expect_sx) > 1e-12f || fabsf(sy - expect_sy) > 1e-12f) {
+                fprintf(stderr,
+                        "FAIL: MV calibration mismatch: got (%.9g, %.9g) expected (%.9g, %.9g)\n",
+                        (double)sx, (double)sy, (double)expect_sx, (double)expect_sy);
+                return 29;
+            }
+            MetalMfgStats cstats;
+            metal_mfg_get_stats(ctx, &cstats);
+            if (!cstats.mv_calibrated || cstats.mv_calibration_probes != 1 ||
+                cstats.mv_scale_x != sx || cstats.mv_scale_y != sy) {
+                fprintf(stderr, "FAIL: calibration stats inconsistent\n");
+                return 30;
+            }
+            // The winning candidate must be strictly better than every other one.
+            float err_best = cstats.mv_calib_error[6];
+            float err_second = 1e30f;
+            for (int k = 0; k < 8; ++k) {
+                if (k == 6) continue;
+                if (cstats.mv_calib_error[k] < err_second) err_second = cstats.mv_calib_error[k];
+            }
+            if (!(err_second > err_best * 1.5f)) {
+                fprintf(stderr, "FAIL: probe did not discriminate (best=%.5f second=%.5f)\n",
+                        (double)err_best, (double)err_second);
+                return 43;
+            }
+            MfgBenchResult cal = mfg_bench_burst(ctx, queue, &bad_inputs, 4,
+                                                 render_synthetic_frame, W, H,
+                                                 cout_ptrs, out_cpu, gt_cpu);
+            metal_mfg_destroy(ctx);
+            if (!cal.ok || cal.avg_psnr < 36.0) {
+                fprintf(stderr, "FAIL: calibrated x4 PSNR too low (%.2f dB < 36 dB)\n", cal.avg_psnr);
+                return 31;
+            }
+            if (cal.avg_psnr < uncal.avg_psnr + 15.0) {
+                fprintf(stderr, "FAIL: calibration did not recover quality (%.2f vs %.2f dB)\n",
+                        cal.avg_psnr, uncal.avg_psnr);
+                return 32;
+            }
+            printf("  mv auto-calib: uncalibrated x4 avg_PSNR=%.2f dB -> locked sx=%.9g sy=%.9g "
+                   "(probe %.3f ms, err best=%.5f vs next=%.5f) -> calibrated x4 avg_PSNR=%.2f dB, min=%.2f dB\n",
+                   uncal.avg_psnr, (double)sx, (double)sy, cstats.last_calibration_ms,
+                   (double)err_best, (double)err_second, cal.avg_psnr, cal.min_psnr);
+
+            // auto_calibrate_mv: probe once on the first encode, no explicit call.
+            MetalMfgConfig acfg = ccfg;
+            acfg.auto_calibrate_mv = true;
+            ctx = metal_mfg_create((__bridge void *)device, &acfg);
+            if (!ctx) {
+                fprintf(stderr, "FAIL: auto-calibration context create failed\n");
+                return 33;
+            }
+            MfgBenchResult autocal = mfg_bench_burst(ctx, queue, &bad_inputs, 4,
+                                                     render_synthetic_frame, W, H,
+                                                     cout_ptrs, out_cpu, gt_cpu);
+            metal_mfg_get_stats(ctx, &cstats);
+            metal_mfg_destroy(ctx);
+            if (!cstats.mv_calibrated || cstats.mv_calibration_probes != 1 ||
+                cstats.mv_scale_x != expect_sx || cstats.mv_scale_y != expect_sy) {
+                fprintf(stderr, "FAIL: auto_calibrate_mv did not lock the convention on first encode\n");
+                return 34;
+            }
+            if (!autocal.ok || autocal.avg_psnr < 36.0) {
+                fprintf(stderr, "FAIL: auto-calibrated x4 PSNR too low (%.2f dB)\n", autocal.avg_psnr);
+                return 35;
+            }
+            printf("  mv auto-calib (auto_calibrate_mv=1, first encode): x4 avg_PSNR=%.2f dB, "
+                   "locked sx=%.9g sy=%.9g, probes=%u\n",
+                   autocal.avg_psnr, (double)cstats.mv_scale_x, (double)cstats.mv_scale_y,
+                   cstats.mv_calibration_probes);
+            free(mv_bad_cpu);
+        }
+
+        // ---- Fast-silhouette anti-ghosting (60 px/frame, high contrast) ----
+        {
+            uint8_t *s_prev = malloc((size_t)W * H * 4);
+            uint8_t *s_curr = malloc((size_t)W * H * 4);
+            uint8_t *s_gt = malloc((size_t)W * H * 4);
+            uint8_t *s_out = malloc((size_t)W * H * 4);
+            float *s_depth = malloc((size_t)W * H * sizeof(float));
+            float *s_mv = malloc((size_t)W * H * 2 * sizeof(float));
+            render_silhouette_scene(s_prev, NULL, NULL, W, H, 0.0f);
+            render_silhouette_scene(s_curr, s_depth, s_mv, W, H, 1.0f);
+
+            id<MTLTexture> s_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> s_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> s_tex_depth = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> s_tex_mv = [device newTextureWithDescriptor:mv_desc];
+            [s_tex_prev replaceRegion:region mipmapLevel:0 withBytes:s_prev bytesPerRow:W * 4];
+            [s_tex_curr replaceRegion:region mipmapLevel:0 withBytes:s_curr bytesPerRow:W * 4];
+            [s_tex_depth replaceRegion:region mipmapLevel:0 withBytes:s_depth bytesPerRow:W * sizeof(float)];
+            [s_tex_mv replaceRegion:region mipmapLevel:0 withBytes:s_mv bytesPerRow:W * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs s_inputs = {
+                .color_prev = (__bridge void *)s_tex_prev,
+                .color_curr = (__bridge void *)s_tex_curr,
+                .depth_curr = (__bridge void *)s_tex_depth,
+                .motion_vectors = (__bridge void *)s_tex_mv,
+            };
+            MetalMfgConfig scfg = {
+                .width = W,
+                .height = H,
+                .multiplier = 4,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+            };
+            MetalMfgContext *ctx = metal_mfg_create((__bridge void *)device, &scfg);
+            if (!ctx) {
+                fprintf(stderr, "FAIL: anti-ghosting context create failed\n");
+                return 36;
+            }
+            id<MTLTexture> souts[5];
+            void *sout_ptrs[5];
+            for (uint32_t i = 0; i < 5; ++i) {
+                souts[i] = [device newTextureWithDescriptor:rgba_desc];
+                sout_ptrs[i] = (__bridge void *)souts[i];
+            }
+            MfgBenchResult sr = mfg_bench_burst(ctx, queue, &s_inputs, 4,
+                                                render_silhouette_scene, W, H,
+                                                sout_ptrs, s_out, s_gt);
+            if (!sr.ok) {
+                fprintf(stderr, "FAIL: anti-ghosting burst encode failed\n");
+                return 37;
+            }
+
+            // Disocclusion mask is derived from the data itself: pixels where the
+            // ground truth equals the *current* frame but the previous frame shows the
+            // occluder (distance > 48 of 255 per channel). That is the vacated strip.
+            uint64_t ghost_strict = 0;
+            uint64_t ghost_naive = 0;
+            uint64_t mask_count = 0;
+            uint64_t mask_late = 0;
+            uint64_t mask_late_mismatch = 0;
+            double mse_strict = 0.0;
+            double mse_strict_late = 0.0;
+            double mse_naive_late = 0.0;
+            const double ghost_dist2 = 24.0 * 24.0;
+            for (uint32_t i = 0; i < 3; ++i) {
+                float t = (float)(i + 1) / 4.0f;
+                render_silhouette_scene(s_gt, NULL, NULL, W, H, t);
+                [souts[i] getBytes:s_out bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                const uint32_t scan_x0 = (uint32_t)(SIL_X0 - 16.0f);
+                const uint32_t scan_x1 = (uint32_t)(SIL_X0 + SIL_BW + SIL_DX + 16.0f);
+                const uint32_t scan_y0 = (uint32_t)(SIL_Y0 - 16.0f);
+                const uint32_t scan_y1 = (uint32_t)(SIL_Y0 + SIL_BH + 16.0f);
+                for (uint32_t y = scan_y0; y < scan_y1; ++y) {
+                    for (uint32_t x = scan_x0; x < scan_x1; ++x) {
+                        size_t idx = ((size_t)y * W + x) * 4;
+                        double dgt[3], dprev[3];
+                        double d_gt_curr = 0.0, d_gt_prev = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            dgt[c] = (double)s_gt[idx + c];
+                            dprev[c] = (double)s_prev[idx + c];
+                            d_gt_curr += ((double)s_gt[idx + c] - (double)s_curr[idx + c]) *
+                                         ((double)s_gt[idx + c] - (double)s_curr[idx + c]);
+                            d_gt_prev += (dgt[c] - dprev[c]) * (dgt[c] - dprev[c]);
+                        }
+                        if (!(d_gt_curr < 16.0 && d_gt_prev > 48.0 * 48.0)) continue;
+                        mask_count++;
+                        double se_strict = 0.0, se_naive = 0.0;
+                        double d_out_prev = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            double out = (double)s_out[idx + c];
+                            double naive = 0.5 * ((double)s_prev[idx + c] + (double)s_curr[idx + c]);
+                            double e_strict = out - dgt[c];
+                            double e_naive = naive - dgt[c];
+                            se_strict += e_strict * e_strict;
+                            se_naive += e_naive * e_naive;
+                            d_out_prev += (out - dprev[c]) * (out - dprev[c]);
+                        }
+                        mse_strict += se_strict;
+                        if (t >= 0.5f) {
+                            mask_late++;
+                            mse_strict_late += se_strict;
+                            mse_naive_late += se_naive;
+                            // A non-zero count means a blended (ghosted) sample slipped
+                            // through; the assertion below requires exactly zero.
+                            if (se_strict > 0.25) mask_late_mismatch++;
+                        }
+                        if (se_strict > ghost_dist2 && d_out_prev > ghost_dist2) ghost_strict++;
+                        if (se_naive > ghost_dist2 && d_out_prev > ghost_dist2) ghost_naive++;
+                    }
+                }
+            }
+            metal_mfg_destroy(ctx);
+            if (mask_count < 500 || mask_late < 500) {
+                fprintf(stderr, "FAIL: disocclusion mask too small (%llu / %llu px)\n",
+                        (unsigned long long)mask_count, (unsigned long long)mask_late);
+                return 38;
+            }
+            const double mse_floor = 1e-6;
+            double denom = (double)mask_late * 3.0;
+            double mse_strict_masked = mse_strict_late / denom;
+            double mse_naive_masked = mse_naive_late / denom;
+            double psnr_strict = 10.0 * log10((255.0 * 255.0) / fmax(mse_strict_masked, mse_floor));
+            double psnr_naive = 10.0 * log10((255.0 * 255.0) / fmax(mse_naive_masked, mse_floor));
+            double mse_early = mse_strict / ((double)mask_count * 3.0);
+            double psnr_early_strict = 10.0 * log10((255.0 * 255.0) / fmax(mse_early, mse_floor));
+            printf("  anti-ghosting (60 px/frame, disocclusion mask=%llu px): "
+                   "ghost_pixels=%llu (naive 50/50=%llu) | vacated-region PSNR(t>=0.5)=%.2f dB (MSE %.7f, %llu/%llu px differ; naive %.2f dB, MSE %.1f; t<0.5 hard=%.2f dB) | full avg_PSNR=%.2f dB\n",
+                   (unsigned long long)mask_count,
+                   (unsigned long long)ghost_strict,
+                   (unsigned long long)ghost_naive,
+                   psnr_strict, mse_strict_masked,
+                   (unsigned long long)mask_late_mismatch, (unsigned long long)mask_late,
+                   psnr_naive, mse_naive_masked,
+                   psnr_early_strict, sr.avg_psnr);
+            if (ghost_strict != 0) {
+                fprintf(stderr, "FAIL: %llu double-vision ghost pixels in the vacated region\n",
+                        (unsigned long long)ghost_strict);
+                return 39;
+            }
+            if (ghost_naive < mask_count / 4) {
+                fprintf(stderr, "FAIL: ghost metric is not sensitive (naive ghost=%llu)\n",
+                        (unsigned long long)ghost_naive);
+                return 40;
+            }
+            if (psnr_strict < psnr_naive + 6.0) {
+                fprintf(stderr, "FAIL: disocclusion PSNR not clearly improved (%.2f vs %.2f dB)\n",
+                        psnr_strict, psnr_naive);
+                return 41;
+            }
+            if (sr.avg_psnr < 27.0) {
+                fprintf(stderr, "FAIL: silhouette scene full-frame PSNR too low (%.2f dB)\n",
+                        sr.avg_psnr);
+                return 42;
+            }
+
+            free(s_prev);
+            free(s_curr);
+            free(s_gt);
+            free(s_out);
+            free(s_depth);
+            free(s_mv);
         }
 
         // ---- Headless presenter monotonic ordering / stale-drop unit check ----
