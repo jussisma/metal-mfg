@@ -581,8 +581,17 @@ kernel void mfg_prepare_mv(
 
                 bool closer = (p.reversed_z != 0u) ? (d > best_d) : (d < best_d);
                 if (closer && diff > 0.002f) {
-                    best_d = d;
-                    best_mv = tg_mv[ty][tx];
+                    float2 nmv = tg_mv[ty][tx];
+                    // Velocity-gated closest-depth dilation: dilate a moving foreground
+                    // occluder's MV outward onto slower/static background, but NEVER
+                    // overwrite fast-orbiting background pixels around a stationary
+                    // 3rd-person character with its ~0 MV (which freezes a 3-4 px halo).
+                    float2 cmv_s = center_mv * scale;
+                    float2 nmv_s = nmv * scale;
+                    if (dot(nmv_s, nmv_s) > dot(cmv_s, cmv_s) * 1.10f) {
+                        best_d = d;
+                        best_mv = nmv;
+                    }
                 }
             }
             depth_edge = saturate(smoothstep(0.015f, 0.12f, max_rel_diff));
@@ -759,13 +768,40 @@ static inline float3 mfg_interpolate_pixel(
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
     float2 mv0 = mv_s0.xy * p.mv_gain;
+    bool has_depth_ref = (p.has_depth != 0u);
+    bool rev_z_ref = (p.reversed_z != 0u);
+    float d_here_ref = has_depth_ref ? depth_tex.sample(nea, uv).x : 0.0f;
+    float mv0_len2 = dot(mv0, mv0);
+
     float2 uv_curr_est0 = clamp(uv - (1.0f - t) * mv0, float2(0.0f), float2(1.0f));
     float4 mv_s1 = mv_field.sample(lin, uv_curr_est0);
+    if (has_depth_ref) {
+        float d_e0 = depth_tex.sample(nea, uv_curr_est0).x;
+        float rthresh = max(0.004f, 0.03f * max(abs(d_here_ref), abs(d_e0)));
+        bool e0_closer = rev_z_ref ? (d_e0 > d_here_ref + rthresh) : (d_e0 < d_here_ref - rthresh);
+        float2 mv1_cand = mv_s1.xy * p.mv_gain;
+        // Never let a background pixel's refinement step steal a stationary/slower
+        // foreground character's MV (prevents speed-proportional phantom contours).
+        if (e0_closer && dot(mv1_cand, mv1_cand) < mv0_len2 * 0.90f) {
+            mv_s1 = mv_s0;
+        }
+    }
     float2 mv1 = mv_s1.xy * p.mv_gain;
     float4 mv_s2 = mv_s1;
     if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) {
         float2 uv_curr_est1 = clamp(uv - (1.0f - t) * mv1, float2(0.0f), float2(1.0f));
-        mv_s2 = mv_field.sample(lin, uv_curr_est1);
+        float4 mv_s2_cand = mv_field.sample(lin, uv_curr_est1);
+        bool reject_s2 = false;
+        if (has_depth_ref) {
+            float d_e1 = depth_tex.sample(nea, uv_curr_est1).x;
+            float rthresh = max(0.004f, 0.03f * max(abs(d_here_ref), abs(d_e1)));
+            bool e1_closer = rev_z_ref ? (d_e1 > d_here_ref + rthresh) : (d_e1 < d_here_ref - rthresh);
+            float2 mv2_cand = mv_s2_cand.xy * p.mv_gain;
+            if (e1_closer && dot(mv2_cand, mv2_cand) < mv0_len2 * 0.90f) {
+                reject_s2 = true;
+            }
+        }
+        mv_s2 = reject_s2 ? mv_s0 : mv_s2_cand;
     }
     float2 mv = mv_s2.xy * p.mv_gain;
     float depth_edge = max(mv_s0.z, max(mv_s1.z, mv_s2.z));
@@ -1077,13 +1113,34 @@ static inline float3 mfg_extrapolate_pixel(
     constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
     constexpr sampler mir(coord::normalized, address::mirrored_repeat, filter::linear);
     const float2 mv0 = mv_s0.xy * p.mv_gain;
+    const float mv0_len2 = dot(mv0, mv0);
     const float2 uv_s0 = clamp(uv + alpha * mv0, float2(0.0f), float2(1.0f));
-    const float4 mv_s1 = mv_field.sample(lin, uv_s0);
+    float4 mv_s1 = mv_field.sample(lin, uv_s0);
+    if (has_depth) {
+        const float d_e0 = depth_tex.sample(nea, uv_s0).x;
+        const float rthresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_e0)));
+        const bool e0_closer = reversed_z ? (d_e0 > d_here + rthresh) : (d_e0 < d_here - rthresh);
+        const float2 mv1_c = mv_s1.xy * p.mv_gain;
+        if (e0_closer && dot(mv1_c, mv1_c) < mv0_len2 * 0.90f) {
+            mv_s1 = mv_s0;
+        }
+    }
     const float2 mv1 = mv_s1.xy * p.mv_gain;
     float4 mv_s2 = mv_s1;
     if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) {
         const float2 uv_s1 = clamp(uv + alpha * mv1, float2(0.0f), float2(1.0f));
-        mv_s2 = mv_field.sample(lin, uv_s1);
+        const float4 mv_s2_c = mv_field.sample(lin, uv_s1);
+        bool reject_s2 = false;
+        if (has_depth) {
+            const float d_e1 = depth_tex.sample(nea, uv_s1).x;
+            const float rthresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_e1)));
+            const bool e1_closer = reversed_z ? (d_e1 > d_here + rthresh) : (d_e1 < d_here - rthresh);
+            const float2 mv2_c = mv_s2_c.xy * p.mv_gain;
+            if (e1_closer && dot(mv2_c, mv2_c) < mv0_len2 * 0.90f) {
+                reject_s2 = true;
+            }
+        }
+        mv_s2 = reject_s2 ? mv_s0 : mv_s2_c;
     }
     float2 mv = mv_s2.xy * p.mv_gain;
     float2 uv_src = uv + alpha * mv;
