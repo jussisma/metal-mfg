@@ -1,5 +1,14 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#if defined(__has_include)
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+#import <MetalFX/MetalFX.h>
+#define MFG_HAS_MTLFX 1
+#endif
+#endif
+#ifndef MFG_HAS_MTLFX
+#define MFG_HAS_MTLFX 0
+#endif
 #include "metal_mfg.h"
 #include "mfg_shader_embed.h"
 #include <math.h>
@@ -17,11 +26,53 @@ typedef struct MfgParams {
     uint32_t _pad;
 } MfgParams;
 
+typedef struct MfgFlowParams {
+    uint32_t full_w;
+    uint32_t full_h;
+    uint32_t half_w;
+    uint32_t half_h;
+    uint32_t coarse_w;
+    uint32_t coarse_h;
+    uint32_t match_w;
+    uint32_t match_h;
+} MfgFlowParams;
+
 struct MetalMfgContext {
     id<MTLDevice> device;
     id<MTLComputePipelineState> pso_prepare_mv;
     id<MTLComputePipelineState> pso_interpolate;
+    id<MTLComputePipelineState> pso_flow_luma_half;
+    id<MTLComputePipelineState> pso_flow_luma_coarse;
+    id<MTLComputePipelineState> pso_flow_match_coarse;
+    id<MTLComputePipelineState> pso_flow_match_fine;
+    id<MTLComputePipelineState> pso_flow_upsample;
     id<MTLTexture> mv_prepared;
+
+    // Optical-flow fallback textures (motion_vectors == NULL).
+    id<MTLTexture> luma_prev_half;
+    id<MTLTexture> luma_curr_half;
+    id<MTLTexture> luma_prev_coarse;
+    id<MTLTexture> luma_curr_coarse;
+    id<MTLTexture> flow_coarse;
+    id<MTLTexture> flow_half;
+    id<MTLTexture> flow_full;
+    uint32_t half_w;
+    uint32_t half_h;
+    uint32_t coarse_w;
+    uint32_t coarse_h;
+    uint32_t match_w;
+    uint32_t match_h;
+
+#if MFG_HAS_MTLFX
+    id<MTLFXFrameInterpolator> mtlfx_interp;
+    id<MTLTexture> mtlfx_scratch;
+    MTLPixelFormat mtlfx_color_fmt;
+    MTLPixelFormat mtlfx_depth_fmt;
+    MTLPixelFormat mtlfx_mv_fmt;
+    bool mtlfx_tried;
+    bool mtlfx_primed;
+#endif
+
     MetalMfgConfig config;
     MetalMfgStats stats;
 };
@@ -36,6 +87,14 @@ static NSString *load_shader_source(void) {
         if (src) return src;
     }
     return [NSString stringWithUTF8String:MFG_SHADER_EMBED];
+}
+
+static id<MTLTexture> mfg_make_private_texture(id<MTLDevice> device, uint32_t w, uint32_t h, MTLPixelFormat fmt) {
+    MTLTextureDescriptor *d =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:d];
 }
 
 MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config) {
@@ -65,36 +124,78 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
             return NULL;
         }
 
-        id<MTLFunction> fn_prep = [lib newFunctionWithName:@"mfg_prepare_mv"];
-        id<MTLFunction> fn_interp = [lib newFunctionWithName:@"mfg_interpolate_frame"];
-        if (!fn_prep || !fn_interp) {
-            fprintf(stderr, "[metal-mfg] missing compute entry points\n");
-            return NULL;
-        }
-
-        id<MTLComputePipelineState> pso_prep = [device newComputePipelineStateWithFunction:fn_prep error:&err];
-        id<MTLComputePipelineState> pso_interp = [device newComputePipelineStateWithFunction:fn_interp error:&err];
-        if (!pso_prep || !pso_interp) {
-            fprintf(stderr, "[metal-mfg] pipeline creation failed: %s\n", err.localizedDescription.UTF8String);
-            return NULL;
+        NSArray<NSString *> *fn_names = @[
+            @"mfg_prepare_mv",
+            @"mfg_interpolate_frame",
+            @"mfg_flow_luma_half",
+            @"mfg_flow_luma_coarse",
+            @"mfg_flow_match_coarse",
+            @"mfg_flow_match_fine",
+            @"mfg_flow_upsample_full",
+        ];
+        id<MTLFunction> fns[7] = {nil};
+        id<MTLComputePipelineState> psos[7] = {nil};
+        for (NSUInteger i = 0; i < fn_names.count; ++i) {
+            fns[i] = [lib newFunctionWithName:fn_names[i]];
+            if (!fns[i]) {
+                fprintf(stderr, "[metal-mfg] missing compute entry point %s\n", fn_names[i].UTF8String);
+                return NULL;
+            }
+            psos[i] = [device newComputePipelineStateWithFunction:fns[i] error:&err];
+            if (!psos[i]) {
+                fprintf(stderr, "[metal-mfg] pipeline creation failed for %s: %s\n",
+                        fn_names[i].UTF8String, err.localizedDescription.UTF8String);
+                return NULL;
+            }
         }
 
         // RGBA16F: xy = prepared motion vector, z = depth-edge discontinuity mask, w = reserved
-        MTLTextureDescriptor *mv_desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                               width:config->width
-                                                              height:config->height
-                                                           mipmapped:NO];
-        mv_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        mv_desc.storageMode = MTLStorageModePrivate;
-        id<MTLTexture> mv_prepared = [device newTextureWithDescriptor:mv_desc];
+        id<MTLTexture> mv_prepared = mfg_make_private_texture(device, config->width, config->height,
+                                                              MTLPixelFormatRGBA16Float);
         if (!mv_prepared) return NULL;
+
+        uint32_t half_w = (config->width + 1u) / 2u;
+        uint32_t half_h = (config->height + 1u) / 2u;
+        uint32_t coarse_w = (half_w + 1u) / 2u;
+        uint32_t coarse_h = (half_h + 1u) / 2u;
+        uint32_t match_w = (coarse_w + 1u) / 2u;
+        uint32_t match_h = (coarse_h + 1u) / 2u;
+
+        id<MTLTexture> luma_prev_half = mfg_make_private_texture(device, half_w, half_h, MTLPixelFormatRGBA16Float);
+        id<MTLTexture> luma_curr_half = mfg_make_private_texture(device, half_w, half_h, MTLPixelFormatRGBA16Float);
+        id<MTLTexture> luma_prev_coarse = mfg_make_private_texture(device, coarse_w, coarse_h, MTLPixelFormatRGBA16Float);
+        id<MTLTexture> luma_curr_coarse = mfg_make_private_texture(device, coarse_w, coarse_h, MTLPixelFormatRGBA16Float);
+        id<MTLTexture> flow_coarse = mfg_make_private_texture(device, match_w, match_h, MTLPixelFormatRG16Float);
+        id<MTLTexture> flow_half = mfg_make_private_texture(device, half_w, half_h, MTLPixelFormatRG16Float);
+        id<MTLTexture> flow_full = mfg_make_private_texture(device, config->width, config->height, MTLPixelFormatRGBA16Float);
+        if (!luma_prev_half || !luma_curr_half || !luma_prev_coarse || !luma_curr_coarse ||
+            !flow_coarse || !flow_half || !flow_full) {
+            return NULL;
+        }
 
         MetalMfgContext *ctx = (MetalMfgContext *)calloc(1, sizeof(MetalMfgContext));
         ctx->device = device;
-        ctx->pso_prepare_mv = pso_prep;
-        ctx->pso_interpolate = pso_interp;
+        ctx->pso_prepare_mv = psos[0];
+        ctx->pso_interpolate = psos[1];
+        ctx->pso_flow_luma_half = psos[2];
+        ctx->pso_flow_luma_coarse = psos[3];
+        ctx->pso_flow_match_coarse = psos[4];
+        ctx->pso_flow_match_fine = psos[5];
+        ctx->pso_flow_upsample = psos[6];
         ctx->mv_prepared = mv_prepared;
+        ctx->luma_prev_half = luma_prev_half;
+        ctx->luma_curr_half = luma_curr_half;
+        ctx->luma_prev_coarse = luma_prev_coarse;
+        ctx->luma_curr_coarse = luma_curr_coarse;
+        ctx->flow_coarse = flow_coarse;
+        ctx->flow_half = flow_half;
+        ctx->flow_full = flow_full;
+        ctx->half_w = half_w;
+        ctx->half_h = half_h;
+        ctx->coarse_w = coarse_w;
+        ctx->coarse_h = coarse_h;
+        ctx->match_w = match_w;
+        ctx->match_h = match_h;
         ctx->config = *config;
         ctx->stats.active_multiplier = config->multiplier;
         ctx->stats.active_backend = METAL_MFG_BACKEND_COMPUTE_WARP;
@@ -105,7 +206,23 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
 void metal_mfg_destroy(MetalMfgContext *ctx) {
     if (!ctx) return;
     @autoreleasepool {
+        ctx->flow_full = nil;
+        ctx->flow_half = nil;
+        ctx->flow_coarse = nil;
+        ctx->luma_curr_coarse = nil;
+        ctx->luma_prev_coarse = nil;
+        ctx->luma_curr_half = nil;
+        ctx->luma_prev_half = nil;
         ctx->mv_prepared = nil;
+#if MFG_HAS_MTLFX
+        ctx->mtlfx_scratch = nil;
+        ctx->mtlfx_interp = nil;
+#endif
+        ctx->pso_flow_upsample = nil;
+        ctx->pso_flow_match_fine = nil;
+        ctx->pso_flow_match_coarse = nil;
+        ctx->pso_flow_luma_coarse = nil;
+        ctx->pso_flow_luma_half = nil;
         ctx->pso_interpolate = nil;
         ctx->pso_prepare_mv = nil;
         ctx->device = nil;
@@ -113,39 +230,7 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
     }
 }
 
-static void encode_prepare_mv(
-    MetalMfgContext *ctx,
-    id<MTLCommandBuffer> cb,
-    const MetalMfgFrameInputs *inputs
-) {
-    id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
-    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_tex;
-
-    MfgParams params = {
-        .width = ctx->config.width,
-        .height = ctx->config.height,
-        .t = 0.5f,
-        .mv_scale_x = ctx->config.mv_scale_x == 0.0f ? 1.0f : ctx->config.mv_scale_x,
-        .mv_scale_y = ctx->config.mv_scale_y == 0.0f ? 1.0f : ctx->config.mv_scale_y,
-        .has_depth = inputs->depth_curr != NULL ? 1u : 0u,
-        .reversed_z = ctx->config.reversed_z ? 1u : 0u,
-        ._pad = 0u,
-    };
-
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:ctx->pso_prepare_mv];
-    [enc setTexture:mv_tex atIndex:0];
-    [enc setTexture:depth_tex atIndex:1];
-    [enc setTexture:ctx->mv_prepared atIndex:2];
-    [enc setBytes:&params length:sizeof(params) atIndex:0];
-
-    MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
-    MTLSize tg = MTLSizeMake(16, 16, 1);
-    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-    [enc endEncoding];
-}
-
-static MfgParams make_interp_params(const MetalMfgContext *ctx, const MetalMfgFrameInputs *inputs, float t) {
+static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFrameInputs *inputs, float t) {
     MfgParams params = {
         .width = ctx->config.width,
         .height = ctx->config.height,
@@ -159,25 +244,20 @@ static MfgParams make_interp_params(const MetalMfgContext *ctx, const MetalMfgFr
     return params;
 }
 
-static void encode_interp_only(
+static void encode_prepare_mv_from(
     MetalMfgContext *ctx,
     id<MTLCommandBuffer> cb,
     const MetalMfgFrameInputs *inputs,
-    float t,
-    id<MTLTexture> out_color
+    id<MTLTexture> mv_source
 ) {
-    MfgParams params = make_interp_params(ctx, inputs, t);
-
-    id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
-    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_tex;
+    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_source;
+    MfgParams params = make_base_params(ctx, inputs, 0.5f);
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:ctx->pso_interpolate];
-    [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
-    [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
+    [enc setComputePipelineState:ctx->pso_prepare_mv];
+    [enc setTexture:mv_source atIndex:0];
+    [enc setTexture:depth_tex atIndex:1];
     [enc setTexture:ctx->mv_prepared atIndex:2];
-    [enc setTexture:out_color atIndex:3];
-    [enc setTexture:depth_tex atIndex:4];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
 
     MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
@@ -186,6 +266,295 @@ static void encode_interp_only(
     [enc endEncoding];
 }
 
+// Encode the 5-pass GPU optical-flow fallback: produces ctx->flow_full
+// (dense full-res screen-space curr -> prev UV-delta motion field).
+static void encode_optical_flow(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs
+) {
+    MfgFlowParams fp = {
+        .full_w = ctx->config.width,
+        .full_h = ctx->config.height,
+        .half_w = ctx->half_w,
+        .half_h = ctx->half_h,
+        .coarse_w = ctx->coarse_w,
+        .coarse_h = ctx->coarse_h,
+        .match_w = ctx->match_w,
+        .match_h = ctx->match_h,
+    };
+    id<MTLTexture> color_prev = (__bridge id<MTLTexture>)inputs->color_prev;
+    id<MTLTexture> color_curr = (__bridge id<MTLTexture>)inputs->color_curr;
+    MTLSize tg16 = MTLSizeMake(16, 16, 1);
+
+    // F1: half-res luma for both frames.
+    {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_flow_luma_half];
+        [enc setTexture:color_prev atIndex:0];
+        [enc setTexture:color_curr atIndex:1];
+        [enc setTexture:ctx->luma_prev_half atIndex:2];
+        [enc setTexture:ctx->luma_curr_half atIndex:3];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(ctx->half_w, ctx->half_h, 1) threadsPerThreadgroup:tg16];
+        [enc endEncoding];
+    }
+    // F2: coarse (1/8-res) luma.
+    {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_flow_luma_coarse];
+        [enc setTexture:ctx->luma_prev_half atIndex:0];
+        [enc setTexture:ctx->luma_curr_half atIndex:1];
+        [enc setTexture:ctx->luma_prev_coarse atIndex:2];
+        [enc setTexture:ctx->luma_curr_coarse atIndex:3];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(ctx->coarse_w, ctx->coarse_h, 1) threadsPerThreadgroup:tg16];
+        [enc endEncoding];
+    }
+    // F3: coarse block matching.
+    {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_flow_match_coarse];
+        [enc setTexture:ctx->luma_prev_coarse atIndex:0];
+        [enc setTexture:ctx->luma_curr_coarse atIndex:1];
+        [enc setTexture:ctx->flow_coarse atIndex:2];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(ctx->match_w, ctx->match_h, 1) threadsPerThreadgroup:tg16];
+        [enc endEncoding];
+    }
+    // F4: half-res refinement.
+    {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_flow_match_fine];
+        [enc setTexture:ctx->luma_prev_half atIndex:0];
+        [enc setTexture:ctx->luma_curr_half atIndex:1];
+        [enc setTexture:ctx->flow_coarse atIndex:2];
+        [enc setTexture:ctx->flow_half atIndex:3];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(ctx->half_w, ctx->half_h, 1) threadsPerThreadgroup:tg16];
+        [enc endEncoding];
+    }
+    // F5: joint-bilateral upsample to full-res flow.
+    {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_flow_upsample];
+        [enc setTexture:ctx->flow_half atIndex:0];
+        [enc setTexture:ctx->luma_curr_half atIndex:1];
+        [enc setTexture:ctx->flow_full atIndex:2];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(ctx->config.width, ctx->config.height, 1) threadsPerThreadgroup:tg16];
+        [enc endEncoding];
+    }
+}
+
+// Runs motion-vector preparation: uses supplied MVs, or GPU optical-flow fallback.
+static void encode_mv_preparation(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs,
+    bool force_flow
+) {
+    id<MTLTexture> mv_source = nil;
+    if (!force_flow && inputs->motion_vectors != NULL) {
+        mv_source = (__bridge id<MTLTexture>)inputs->motion_vectors;
+    } else {
+        encode_optical_flow(ctx, cb, inputs);
+        mv_source = ctx->flow_full;
+    }
+    encode_prepare_mv_from(ctx, cb, inputs, mv_source);
+}
+
+static MfgParams make_interp_params(const MetalMfgContext *ctx, const MetalMfgFrameInputs *inputs, float t) {
+    return make_base_params(ctx, inputs, t);
+}
+
+static void encode_interp_dispatch(
+    MetalMfgContext *ctx,
+    id<MTLComputeCommandEncoder> enc,
+    const MetalMfgFrameInputs *inputs,
+    float t,
+    id<MTLTexture> out_color
+) {
+    MfgParams params = make_interp_params(ctx, inputs, t);
+    id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
+
+    [enc setComputePipelineState:ctx->pso_interpolate];
+    [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
+    [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
+    [enc setTexture:ctx->mv_prepared atIndex:2];
+    [enc setTexture:out_color atIndex:3];
+    [enc setTexture:depth_tex atIndex:4];
+    [enc setBytes:&params length:sizeof(params) atIndex:0];
+    MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+static void encode_compute_frame(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs,
+    float t,
+    id<MTLTexture> out_color
+) {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_interp_dispatch(ctx, enc, inputs, t, out_color);
+    [enc endEncoding];
+}
+
+#if MFG_HAS_MTLFX
+static void destroy_mtlfx(MetalMfgContext *ctx) {
+    ctx->mtlfx_scratch = nil;
+    ctx->mtlfx_interp = nil;
+    ctx->mtlfx_color_fmt = MTLPixelFormatInvalid;
+    ctx->mtlfx_depth_fmt = MTLPixelFormatInvalid;
+    ctx->mtlfx_mv_fmt = MTLPixelFormatInvalid;
+    ctx->mtlfx_primed = false;
+}
+
+static bool ensure_mtlfx(MetalMfgContext *ctx, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> mv) {
+    if (@available(macOS 26.0, *)) {
+        MTLPixelFormat cfmt = color.pixelFormat;
+        MTLPixelFormat dfmt = depth.pixelFormat;
+        MTLPixelFormat mfmt = mv.pixelFormat;
+        if (ctx->mtlfx_interp &&
+            ctx->mtlfx_color_fmt == cfmt &&
+            ctx->mtlfx_depth_fmt == dfmt &&
+            ctx->mtlfx_mv_fmt == mfmt &&
+            ctx->mtlfx_scratch &&
+            ctx->mtlfx_scratch.width == ctx->config.width &&
+            ctx->mtlfx_scratch.height == ctx->config.height) {
+            return true;
+        }
+        destroy_mtlfx(ctx);
+        if (![MTLFXFrameInterpolatorDescriptor supportsDevice:ctx->device]) {
+            return false;
+        }
+        MTLFXFrameInterpolatorDescriptor *desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
+        desc.colorTextureFormat = cfmt;
+        desc.outputTextureFormat = cfmt;
+        desc.depthTextureFormat = dfmt;
+        desc.motionTextureFormat = mfmt;
+        desc.inputWidth = ctx->config.width;
+        desc.inputHeight = ctx->config.height;
+        desc.outputWidth = ctx->config.width;
+        desc.outputHeight = ctx->config.height;
+
+        id<MTLFXFrameInterpolator> interp = nil;
+        @try {
+            interp = [desc newFrameInterpolatorWithDevice:ctx->device];
+        } @catch (NSException *ex) {
+            fprintf(stderr, "[metal-mfg] MetalFX frame interpolator unavailable: %s\n",
+                    ex.reason.UTF8String);
+            interp = nil;
+        }
+        if (!interp) {
+            ctx->mtlfx_tried = true;
+            return false;
+        }
+        MTLTextureDescriptor *sdesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cfmt
+                                                               width:ctx->config.width
+                                                              height:ctx->config.height
+                                                           mipmapped:NO];
+        // Must advertise the interpolator's required output usage (render target).
+        sdesc.usage = interp.outputTextureUsage | MTLTextureUsageShaderRead;
+        sdesc.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> scratch = [ctx->device newTextureWithDescriptor:sdesc];
+        if (!scratch) {
+            interp = nil;
+            ctx->mtlfx_tried = true;
+            return false;
+        }
+        ctx->mtlfx_interp = interp;
+        ctx->mtlfx_scratch = scratch;
+        ctx->mtlfx_color_fmt = cfmt;
+        ctx->mtlfx_depth_fmt = dfmt;
+        ctx->mtlfx_mv_fmt = mfmt;
+        ctx->mtlfx_tried = true;
+        return true;
+    }
+    ctx->mtlfx_tried = true;
+    return false;
+}
+
+static bool encode_mtlfx_frame(
+    MetalMfgContext *ctx,
+    id<MTLCommandBuffer> cb,
+    const MetalMfgFrameInputs *inputs,
+    id<MTLTexture> out_color
+) {
+    if (!inputs->depth_curr || !inputs->motion_vectors) return false;
+    id<MTLTexture> color_prev = (__bridge id<MTLTexture>)inputs->color_prev;
+    id<MTLTexture> color_curr = (__bridge id<MTLTexture>)inputs->color_curr;
+    id<MTLTexture> depth_tex = (__bridge id<MTLTexture>)inputs->depth_curr;
+    id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
+    if (!ensure_mtlfx(ctx, color_curr, depth_tex, mv_tex)) return false;
+
+    if (@available(macOS 26.0, *)) {
+        id<MTLFXFrameInterpolator> interp = ctx->mtlfx_interp;
+        interp.colorTexture = color_curr;
+        interp.prevColorTexture = color_prev;
+        interp.depthTexture = depth_tex;
+        interp.motionTexture = mv_tex;
+        interp.outputTexture = ctx->mtlfx_scratch;
+        float sx = ctx->config.mv_scale_x == 0.0f ? 1.0f : ctx->config.mv_scale_x;
+        float sy = ctx->config.mv_scale_y == 0.0f ? 1.0f : ctx->config.mv_scale_y;
+        // Raw MV * mv_scale = normalized UV delta; MetalFX consumes pixel deltas.
+        interp.motionVectorScaleX = sx * (float)ctx->config.width;
+        interp.motionVectorScaleY = sy * (float)ctx->config.height;
+        interp.depthReversed = ctx->config.reversed_z ? YES : NO;
+        interp.deltaTime = 1.0f / 60.0f;
+        interp.nearPlane = 0.1f;
+        interp.farPlane = 1000.0f;
+        interp.fieldOfView = 60.0f;
+        interp.aspectRatio = (float)ctx->config.width / (float)ctx->config.height;
+
+        @try {
+            // MTLFXFrameInterpolator maintains internal temporal history. On the
+            // first encode after creation/reset, prime with the previous frame so
+            // the t=0.5 midpoint is generated; afterwards feeding [prev, curr]
+            // each call keeps history valid and produces the midpoint directly.
+            if (!ctx->mtlfx_primed) {
+                interp.colorTexture = color_prev;
+                interp.prevColorTexture = color_prev;
+                interp.shouldResetHistory = YES;
+                [interp encodeToCommandBuffer:cb];
+                interp.shouldResetHistory = NO;
+                [interp encodeToCommandBuffer:cb];
+            } else {
+                interp.colorTexture = color_prev;
+                interp.prevColorTexture = color_prev;
+                interp.shouldResetHistory = NO;
+                [interp encodeToCommandBuffer:cb];
+            }
+            interp.colorTexture = color_curr;
+            interp.prevColorTexture = color_prev;
+            interp.shouldResetHistory = NO;
+            [interp encodeToCommandBuffer:cb];
+            ctx->mtlfx_primed = true;
+        } @catch (NSException *ex) {
+            fprintf(stderr, "[metal-mfg] MetalFX encode failed: %s\n", ex.reason.UTF8String);
+            return false;
+        }
+        // MetalFX requires a private output texture; blit to the caller's texture.
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:ctx->mtlfx_scratch
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(ctx->config.width, ctx->config.height, 1)
+                    toTexture:out_color
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        return true;
+    }
+    return false;
+}
+#endif
+
 bool metal_mfg_encode_at(
     MetalMfgContext *ctx,
     void *mtl_command_buffer,
@@ -193,15 +562,29 @@ bool metal_mfg_encode_at(
     float t,
     void *out_color
 ) {
-    if (!ctx || !mtl_command_buffer || !inputs || !inputs->color_prev || !inputs->color_curr || !inputs->motion_vectors || !out_color) {
+    if (!ctx || !mtl_command_buffer || !inputs || !inputs->color_prev || !inputs->color_curr || !out_color) {
         return false;
     }
     if (!(t > 0.0f && t < 1.0f)) return false;
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
-        encode_prepare_mv(ctx, cb, inputs);
-        encode_interp_only(ctx, cb, inputs, t, (__bridge id<MTLTexture>)out_color);
+        id<MTLTexture> out_tex = (__bridge id<MTLTexture>)out_color;
+        bool used_hybrid = false;
+        bool want_hybrid = (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX) &&
+                           inputs->motion_vectors != NULL && inputs->depth_curr != NULL &&
+                           fabsf(t - 0.5f) < 1e-4f;
+#if MFG_HAS_MTLFX
+        if (want_hybrid) {
+            used_hybrid = encode_mtlfx_frame(ctx, cb, inputs, out_tex);
+        }
+#endif
+        if (!used_hybrid) {
+            encode_mv_preparation(ctx, cb, inputs, false);
+            encode_compute_frame(ctx, cb, inputs, t, out_tex);
+        }
+        ctx->stats.active_backend = used_hybrid ? METAL_MFG_BACKEND_HYBRID_MTLFX
+                                                 : METAL_MFG_BACKEND_COMPUTE_WARP;
         ctx->stats.frames_generated += 1;
         return true;
     }
@@ -215,32 +598,65 @@ bool metal_mfg_encode_burst(
     uint32_t out_count
 ) {
     if (!ctx || !mtl_command_buffer || !inputs || !out_textures) return false;
+    if (!inputs->color_prev || !inputs->color_curr) return false;
     uint32_t expected = ctx->config.multiplier - 1;
     if (out_count != expected) return false;
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
-        // Prepare motion vector field ONCE per real frame, then synthesize all (M - 1)
-        // frames in a single compute encoder to minimize encoder-switch overhead.
-        encode_prepare_mv(ctx, cb, inputs);
-        id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
-        id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : mv_tex;
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso_interpolate];
-        [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
-        [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
-        [enc setTexture:ctx->mv_prepared atIndex:2];
-        [enc setTexture:depth_tex atIndex:4];
-        MTLSize grid = MTLSizeMake(ctx->config.width, ctx->config.height, 1);
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        for (uint32_t i = 0; i < out_count; ++i) {
-            float t = (float)(i + 1) / (float)ctx->config.multiplier;
-            MfgParams params = make_interp_params(ctx, inputs, t);
-            [enc setTexture:(__bridge id<MTLTexture>)out_textures[i] atIndex:3];
-            [enc setBytes:&params length:sizeof(params) atIndex:0];
-            [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        bool used_hybrid = false;
+#if MFG_HAS_MTLFX
+        if (ctx->config.backend == METAL_MFG_BACKEND_HYBRID_MTLFX &&
+            inputs->motion_vectors != NULL && inputs->depth_curr != NULL &&
+            (ctx->config.multiplier == 2 || ctx->config.multiplier == 4)) {
+            id<MTLTexture> c0 = (__bridge id<MTLTexture>)out_textures[0];
+            if (ctx->config.multiplier == 2) {
+                used_hybrid = encode_mtlfx_frame(ctx, cb, inputs, c0);
+                if (!used_hybrid) {
+                    encode_mv_preparation(ctx, cb, inputs, false);
+                    encode_compute_frame(ctx, cb, inputs, 0.5f, c0);
+                }
+            } else {
+                // x4: MTLFX for t=0.5 (frame index 1), compute synthesis for t=0.25 / 0.75.
+                id<MTLTexture> c1 = (__bridge id<MTLTexture>)out_textures[1];
+                id<MTLTexture> c2 = (__bridge id<MTLTexture>)out_textures[2];
+                // Preparation + compute frames only if MetalFX actually initializes.
+                id<MTLTexture> color_curr = (__bridge id<MTLTexture>)inputs->color_curr;
+                id<MTLTexture> depth_tex = (__bridge id<MTLTexture>)inputs->depth_curr;
+                id<MTLTexture> mv_tex = (__bridge id<MTLTexture>)inputs->motion_vectors;
+                if (ensure_mtlfx(ctx, color_curr, depth_tex, mv_tex)) {
+                    encode_mv_preparation(ctx, cb, inputs, false);
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_interp_dispatch(ctx, enc, inputs, 0.25f, c0);
+                    encode_interp_dispatch(ctx, enc, inputs, 0.75f, c2);
+                    [enc endEncoding];
+                    used_hybrid = encode_mtlfx_frame(ctx, cb, inputs, c1);
+                }
+                if (!used_hybrid) {
+                    encode_mv_preparation(ctx, cb, inputs, false);
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (uint32_t i = 0; i < out_count; ++i) {
+                        float t = (float)(i + 1) / (float)ctx->config.multiplier;
+                        encode_interp_dispatch(ctx, enc, inputs, t, (__bridge id<MTLTexture>)out_textures[i]);
+                    }
+                    [enc endEncoding];
+                }
+            }
+        } else
+#endif
+        {
+            // Prepare motion vector field ONCE per real frame, then synthesize all
+            // (M - 1) frames in a single compute encoder.
+            encode_mv_preparation(ctx, cb, inputs, false);
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (uint32_t i = 0; i < out_count; ++i) {
+                float t = (float)(i + 1) / (float)ctx->config.multiplier;
+                encode_interp_dispatch(ctx, enc, inputs, t, (__bridge id<MTLTexture>)out_textures[i]);
+            }
+            [enc endEncoding];
         }
-        [enc endEncoding];
+        ctx->stats.active_backend = used_hybrid ? METAL_MFG_BACKEND_HYBRID_MTLFX
+                                                 : METAL_MFG_BACKEND_COMPUTE_WARP;
         ctx->stats.frames_generated += out_count;
         return true;
     }

@@ -434,7 +434,7 @@ static void process_job(MetalMfgPresenter *p, PresenterJob *job) {
                 .color_prev = (__bridge void *)slot->prev,
                 .color_curr = (__bridge void *)slot->curr,
                 .depth_curr = slot->depth ? (__bridge void *)slot->depth : NULL,
-                .motion_vectors = (__bridge void *)slot->mv,
+                .motion_vectors = slot->mv ? (__bridge void *)slot->mv : NULL,
             };
             void *out_ptrs[MFG_PRESENTER_MAX_INTERP];
             for (uint32_t i = 0; i < gen_count; ++i) {
@@ -513,7 +513,7 @@ bool metal_mfg_presenter_submit(
     void *optional_ui_tex,
     double frame_interval_s
 ) {
-    if (!p || !inputs || !inputs->color_prev || !inputs->color_curr || !inputs->motion_vectors) {
+    if (!p || !inputs || !inputs->color_prev || !inputs->color_curr) {
         return false;
     }
     if (!(frame_interval_s > 0.0) || !isfinite(frame_interval_s)) return false;
@@ -525,14 +525,14 @@ bool metal_mfg_presenter_submit(
         id<MTLTexture> src_prev = (__bridge id<MTLTexture>)inputs->color_prev;
         id<MTLTexture> src_curr = (__bridge id<MTLTexture>)inputs->color_curr;
         id<MTLTexture> src_depth = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : nil;
-        id<MTLTexture> src_mv = (__bridge id<MTLTexture>)inputs->motion_vectors;
+        id<MTLTexture> src_mv = inputs->motion_vectors ? (__bridge id<MTLTexture>)inputs->motion_vectors : nil;
         id<MTLTexture> src_ui = optional_ui_tex ? (__bridge id<MTLTexture>)optional_ui_tex : nil;
 
         uint32_t width = p->config.width;
         uint32_t height = p->config.height;
         if (src_curr.width < width || src_curr.height < height ||
             src_prev.width < width || src_prev.height < height ||
-            src_mv.width < width || src_mv.height < height) {
+            (src_mv && (src_mv.width < width || src_mv.height < height))) {
             return false;
         }
 
@@ -587,12 +587,14 @@ bool metal_mfg_presenter_submit(
         if (src_depth) {
             new_depth = ensure_snapshot_texture(slot->depth, p->device, width, height, src_depth.pixelFormat);
         }
-        id<MTLTexture> new_mv = ensure_snapshot_texture(slot->mv, p->device, width, height, src_mv.pixelFormat);
+        id<MTLTexture> new_mv = src_mv
+            ? ensure_snapshot_texture(slot->mv, p->device, width, height, src_mv.pixelFormat)
+            : nil;
         id<MTLTexture> new_ui = nil;
         if (src_ui) {
             new_ui = ensure_snapshot_texture(slot->ui, p->device, width, height, src_ui.pixelFormat);
         }
-        if (!new_prev || !new_curr || !new_mv || (src_depth && !new_depth) || (src_ui && !new_ui)) {
+        if (!new_prev || !new_curr || (src_mv && !new_mv) || (src_depth && !new_depth) || (src_ui && !new_ui)) {
             pthread_mutex_unlock(&p->lock);
             return false;
         }
@@ -609,7 +611,7 @@ bool metal_mfg_presenter_submit(
         encode_copy_texture(blit, src_prev, slot->prev);
         encode_copy_texture(blit, src_curr, slot->curr);
         if (src_depth) encode_copy_texture(blit, src_depth, slot->depth);
-        encode_copy_texture(blit, src_mv, slot->mv);
+        if (src_mv) encode_copy_texture(blit, src_mv, slot->mv);
         if (src_ui) encode_copy_texture(blit, src_ui, slot->ui);
         [blit endEncoding];
         [copy_cb commit];

@@ -87,6 +87,50 @@ static double compute_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint3
     return 10.0 * log10((255.0 * 255.0) / mse);
 }
 
+static inline double luma_at(const uint8_t *p) {
+    return 0.299 * (double)p[0] + 0.587 * (double)p[1] + 0.114 * (double)p[2];
+}
+
+// Structural similarity on luma (8x8 non-overlapping windows over interior).
+static double compute_ssim(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h) {
+    const double C1 = (0.01 * 255.0) * (0.01 * 255.0);
+    const double C2 = (0.03 * 255.0) * (0.03 * 255.0);
+    double sum = 0.0;
+    size_t blocks = 0;
+    const uint32_t margin = 32;
+    for (uint32_t by = margin; by + 8 <= h - margin; by += 8) {
+        for (uint32_t bx = margin; bx + 8 <= w - margin; bx += 8) {
+            double ma = 0.0, mb = 0.0;
+            double la[64], lb[64];
+            int k = 0;
+            for (uint32_t y = 0; y < 8; ++y) {
+                for (uint32_t x = 0; x < 8; ++x) {
+                    size_t idx = ((size_t)(by + y) * w + (bx + x)) * 4;
+                    double va = luma_at(a + idx);
+                    double vb = luma_at(b + idx);
+                    la[k] = va; lb[k] = vb; k++;
+                    ma += va; mb += vb;
+                }
+            }
+            ma /= 64.0; mb /= 64.0;
+            double va = 0.0, vb = 0.0, cov = 0.0;
+            for (int i = 0; i < 64; ++i) {
+                double da = la[i] - ma;
+                double db = lb[i] - mb;
+                va += da * da;
+                vb += db * db;
+                cov += da * db;
+            }
+            va /= 64.0; vb /= 64.0; cov /= 64.0;
+            double num = (2.0 * ma * mb + C1) * (2.0 * cov + C2);
+            double den = (ma * ma + mb * mb + C1) * (va + vb + C2);
+            sum += num / den;
+            blocks++;
+        }
+    }
+    return blocks ? sum / (double)blocks : 0.0;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -168,35 +212,223 @@ int main(void) {
                 out_ptrs[i] = (__bridge void *)outs[i];
             }
 
-            // Warmup + timed run
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            if (!metal_mfg_encode_burst(ctx, (__bridge void *)cb, &inputs, out_ptrs, gen_count)) {
+            // Warmup burst, then take the best of 5 timed bursts (steady-state GPU ms).
+            id<MTLCommandBuffer> wcb = [queue commandBuffer];
+            if (!metal_mfg_encode_burst(ctx, (__bridge void *)wcb, &inputs, out_ptrs, gen_count)) {
                 fprintf(stderr, "Burst encode failed for x%u\n", M);
                 return 3;
             }
-            [cb commit];
-            [cb waitUntilCompleted];
+            [wcb commit];
+            [wcb waitUntilCompleted];
 
-            double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            double gpu_ms = 1e9;
+            for (int rep = 0; rep < 5; ++rep) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(ctx, (__bridge void *)cb, &inputs, out_ptrs, gen_count)) {
+                    fprintf(stderr, "Burst encode failed for x%u\n", M);
+                    return 3;
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+                double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                if (ms < gpu_ms) gpu_ms = ms;
+            }
             double min_psnr = 999.0;
             double avg_psnr = 0.0;
+            double min_ssim = 1.0;
+            double avg_ssim = 0.0;
             for (uint32_t i = 0; i < gen_count; ++i) {
                 float t = (float)(i + 1) / (float)M;
                 render_synthetic_frame(gt_cpu, NULL, NULL, W, H, t);
                 [outs[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
                 double psnr = compute_psnr(out_cpu, gt_cpu, W, H);
+                double ssim = compute_ssim(out_cpu, gt_cpu, W, H);
                 avg_psnr += psnr;
                 if (psnr < min_psnr) min_psnr = psnr;
+                avg_ssim += ssim;
+                if (ssim < min_ssim) min_ssim = ssim;
             }
             avg_psnr /= (double)gen_count;
-            printf("  x%u (%u gen frames @ 1080p): burst_gpu=%.3f ms (%.3f ms/gen-frame) | avg_PSNR=%.2f dB, min_PSNR=%.2f dB\n",
-                   M, gen_count, gpu_ms, gpu_ms / (double)gen_count, avg_psnr, min_psnr);
+            avg_ssim /= (double)gen_count;
+            printf("  x%u (%u gen frames @ 1080p): burst_gpu=%.3f ms (%.3f ms/gen-frame) | avg_PSNR=%.2f dB, min_PSNR=%.2f dB | avg_SSIM=%.4f, min_SSIM=%.4f\n",
+                   M, gen_count, gpu_ms, gpu_ms / (double)gen_count, avg_psnr, min_psnr, avg_ssim, min_ssim);
 
             if (min_psnr < 34.0) {
                 fprintf(stderr, "FAIL: PSNR too low for x%u (%.2f dB)\n", M, min_psnr);
                 return 4;
             }
+            if (M == 6 && gpu_ms >= 0.8) {
+                fprintf(stderr, "FAIL: x6 burst too slow (%.3f ms >= 0.8 ms)\n", gpu_ms);
+                return 24;
+            }
             metal_mfg_destroy(ctx);
+        }
+
+        // ---- Optical-Flow Fallback test (motion_vectors == NULL, no depth) ----
+        {
+            MetalMfgFrameInputs flow_inputs = {
+                .color_prev = (__bridge void *)tex_prev,
+                .color_curr = (__bridge void *)tex_curr,
+                .depth_curr = NULL,
+                .motion_vectors = NULL,
+            };
+            const uint32_t flow_mults[] = {2, 4};
+            for (size_t mi = 0; mi < 2; ++mi) {
+                uint32_t M = flow_mults[mi];
+                MetalMfgConfig cfg = {
+                    .width = W,
+                    .height = H,
+                    .multiplier = M,
+                    .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                    .mv_scale_x = 1.0f,
+                    .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                };
+                MetalMfgContext *ctx = metal_mfg_create((__bridge void *)device, &cfg);
+                if (!ctx) {
+                    fprintf(stderr, "Failed to create optical-flow context for x%u\n", M);
+                    return 15;
+                }
+                uint32_t gen_count = M - 1;
+                id<MTLTexture> outs[5];
+                void *out_ptrs[5];
+                for (uint32_t i = 0; i < gen_count; ++i) {
+                    outs[i] = [device newTextureWithDescriptor:rgba_desc];
+                    out_ptrs[i] = (__bridge void *)outs[i];
+                }
+                // Warmup to populate GPU caches/pipelines.
+                id<MTLCommandBuffer> cw = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(ctx, (__bridge void *)cw, &flow_inputs, out_ptrs, gen_count)) {
+                    fprintf(stderr, "Optical-flow burst encode failed for x%u\n", M);
+                    return 16;
+                }
+                [cw commit];
+                [cw waitUntilCompleted];
+
+                double gpu_ms = 1e9;
+                for (int rep = 0; rep < 5; ++rep) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    if (!metal_mfg_encode_burst(ctx, (__bridge void *)cb, &flow_inputs, out_ptrs, gen_count)) {
+                        fprintf(stderr, "Optical-flow burst encode failed for x%u\n", M);
+                        return 17;
+                    }
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                    if (ms < gpu_ms) gpu_ms = ms;
+                }
+
+                double min_psnr = 999.0, avg_psnr = 0.0, avg_ssim = 0.0;
+                double avg_repeat_psnr = 0.0;
+                for (uint32_t i = 0; i < gen_count; ++i) {
+                    float t = (float)(i + 1) / (float)M;
+                    render_synthetic_frame(gt_cpu, NULL, NULL, W, H, t);
+                    [outs[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                    double psnr = compute_psnr(out_cpu, gt_cpu, W, H);
+                    double ssim = compute_ssim(out_cpu, gt_cpu, W, H);
+                    avg_psnr += psnr;
+                    avg_ssim += ssim;
+                    if (psnr < min_psnr) min_psnr = psnr;
+                    // Naive frame-repeat baseline: nearest real frame (prev for t<0.5, curr otherwise).
+                    double p_prev = compute_psnr(prev_cpu, gt_cpu, W, H);
+                    double p_curr = compute_psnr(curr_cpu, gt_cpu, W, H);
+                    avg_repeat_psnr += (t < 0.5f) ? p_prev : p_curr;
+                }
+                avg_psnr /= (double)gen_count;
+                avg_ssim /= (double)gen_count;
+                avg_repeat_psnr /= (double)gen_count;
+                printf("  optical-flow fallback x%u (mv=NULL, depth=NULL @ 1080p): burst_gpu=%.3f ms | avg_PSNR=%.2f dB (repeat=%.2f dB), min_PSNR=%.2f dB | avg_SSIM=%.4f\n",
+                       M, gpu_ms, avg_psnr, avg_repeat_psnr, min_psnr, avg_ssim);
+                if (gpu_ms >= 1.5) {
+                    fprintf(stderr, "FAIL: optical-flow x%u too slow (%.3f ms >= 1.5 ms)\n", M, gpu_ms);
+                    return 18;
+                }
+                if (avg_psnr < avg_repeat_psnr + 2.0) {
+                    fprintf(stderr, "FAIL: optical-flow x%u PSNR not clearly better than repeat (%.2f vs %.2f)\n",
+                            M, avg_psnr, avg_repeat_psnr);
+                    return 19;
+                }
+                metal_mfg_destroy(ctx);
+            }
+        }
+
+        // ---- Hybrid MTLFX backend test (macOS 26+ / MetalFXFrameInterpolator) ----
+        {
+            if (@available(macOS 26.0, *)) {
+                const uint32_t hybrid_mults[] = {2, 4};
+                for (size_t mi = 0; mi < 2; ++mi) {
+                    uint32_t M = hybrid_mults[mi];
+                    MetalMfgConfig cfg = {
+                        .width = W,
+                        .height = H,
+                        .multiplier = M,
+                        .backend = METAL_MFG_BACKEND_HYBRID_MTLFX,
+                        .mv_scale_x = 1.0f,
+                        .mv_scale_y = 1.0f,
+                        .reversed_z = true,
+                    };
+                    MetalMfgContext *ctx = metal_mfg_create((__bridge void *)device, &cfg);
+                    if (!ctx) {
+                        fprintf(stderr, "Failed to create hybrid context for x%u\n", M);
+                        return 20;
+                    }
+                    uint32_t gen_count = M - 1;
+                    id<MTLTexture> outs[5];
+                    void *out_ptrs[5];
+                    for (uint32_t i = 0; i < gen_count; ++i) {
+                        outs[i] = [device newTextureWithDescriptor:rgba_desc];
+                        out_ptrs[i] = (__bridge void *)outs[i];
+                    }
+                    id<MTLCommandBuffer> cw = [queue commandBuffer];
+                    if (!metal_mfg_encode_burst(ctx, (__bridge void *)cw, &inputs, out_ptrs, gen_count)) {
+                        fprintf(stderr, "Hybrid burst encode failed for x%u\n", M);
+                        return 21;
+                    }
+                    [cw commit];
+                    [cw waitUntilCompleted];
+                    MetalMfgStats hstats;
+                    metal_mfg_get_stats(ctx, &hstats);
+                    if (hstats.active_backend != METAL_MFG_BACKEND_HYBRID_MTLFX) {
+                        printf("  hybrid MTLFX x%u: unavailable on this device/format — skipped gracefully (active_backend=COMPUTE_WARP)\n", M);
+                        metal_mfg_destroy(ctx);
+                        continue;
+                    }
+                    double gpu_ms = 1e9;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        if (!metal_mfg_encode_burst(ctx, (__bridge void *)cb, &inputs, out_ptrs, gen_count)) {
+                            fprintf(stderr, "Hybrid timed burst encode failed for x%u\n", M);
+                            return 22;
+                        }
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                        if (ms < gpu_ms) gpu_ms = ms;
+                    }
+                    double avg_psnr = 0.0, min_psnr = 999.0, avg_ssim = 0.0;
+                    for (uint32_t i = 0; i < gen_count; ++i) {
+                        float t = (float)(i + 1) / (float)M;
+                        render_synthetic_frame(gt_cpu, NULL, NULL, W, H, t);
+                        [outs[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                        double psnr = compute_psnr(out_cpu, gt_cpu, W, H);
+                        double ssim = compute_ssim(out_cpu, gt_cpu, W, H);
+                        avg_psnr += psnr;
+                        avg_ssim += ssim;
+                        if (psnr < min_psnr) min_psnr = psnr;
+                    }
+                    avg_psnr /= (double)gen_count;
+                    avg_ssim /= (double)gen_count;
+                    printf("  hybrid MTLFX x%u (%u gen frames @ 1080p): burst_gpu=%.3f ms | avg_PSNR=%.2f dB, min_PSNR=%.2f dB | avg_SSIM=%.4f | active_backend=HYBRID_MTLFX\n",
+                           M, gen_count, gpu_ms, avg_psnr, min_psnr, avg_ssim);
+                    if (min_psnr < 30.0) {
+                        fprintf(stderr, "FAIL: hybrid MTLFX x%u PSNR too low (%.2f dB)\n", M, min_psnr);
+                        return 23;
+                    }
+                    metal_mfg_destroy(ctx);
+                }
+            } else {
+                printf("  hybrid MTLFX: skipped (requires macOS 26+)\n");
+            }
         }
 
         // ---- Headless presenter monotonic ordering / stale-drop unit check ----

@@ -1,6 +1,6 @@
 CC := clang
 CFLAGS := -O2 -Wall -Wextra -Werror -fobjc-arc -Iinclude
-FRAMEWORKS := -framework Foundation -framework Metal -framework QuartzCore
+FRAMEWORKS := -framework Foundation -framework Metal -framework QuartzCore -weak_framework MetalFX
 VIEWER_FRAMEWORKS := -framework AppKit -framework CoreGraphics -framework CoreText
 
 .PHONY: all test viewer clean
