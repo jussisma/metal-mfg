@@ -1,0 +1,243 @@
+# Engineering Chronicle — metal-mfg
+
+A dated log of what was built, what broke, what was measured, and what was
+learned. Every benchmark number below was produced by the test binary in this
+repository on the reference machine; nothing is estimated.
+
+**Reference machine**
+
+| | |
+|---|---|
+| SoC | Apple M4 Max, 40-core GPU |
+| Memory | 64 GB unified |
+| OS | macOS 27.0 (build 26A428), Metal 4 |
+| Display | 1920×1080 @ 144 Hz (PHL 242E1GJ) |
+| Toolchain | Apple clang, `-O2 -Wall -Wextra -Werror`, MSL 3.2 |
+| Benchmark scene | 1080p synthetic: panning textured background + moving foreground slab, exact analytic MVs and depth |
+| Timing method | best of 5 bursts, `MTLCommandBuffer.GPUEndTime − GPUStartTime` |
+
+Historical rows for v0.1–v0.3 were produced by re-running each tagged commit's
+own test binary on the same machine (git worktrees at `6a40a12`, `460d22e`), so
+they are directly comparable with v0.4 rather than being recalled values. Burst
+times on an idle M4 Max vary by ±0.05 ms run to run; quality numbers are
+deterministic.
+
+---
+
+## 2026-12-15 00:02 — v0.1: bidirectional warp + depth disocclusion (`6a40a12`)
+
+First working multi-frame generator. C ABI + dylib, one MSL file, one kernel for
+MV preparation and one for interpolation.
+
+* `mfg_prepare_mv`: 3×3 depth test, foreground MV dilation across silhouettes.
+* `mfg_interpolate_frame`: bidirectional warp at `t`, photometric disocclusion
+  test, 8-tap bilateral hole fill.
+* Multipliers x2–x6, all intermediate frames in one compute encoder.
+
+```
+x2 (1 frame @1080p): burst 0.208 ms (0.208 ms/frame) | avg_PSNR 36.42 dB
+x3 (2 frames)      : burst 0.277 ms (0.139 ms/frame) | avg_PSNR 38.06 dB, min 37.90
+x4 (3 frames)      : burst 0.243 ms (0.081 ms/frame) | avg_PSNR 38.28 dB, min 36.42
+x6 (5 frames)      : burst 0.370 ms (0.074 ms/frame) | avg_PSNR 38.92 dB, min 36.42
+```
+
+**Lesson.** The GPU work was never the problem: five interpolated 1080p frames
+in 0.37 ms. Everything that went wrong later was about *when* frames reach the
+display, not about how they are computed.
+
+**Lesson.** A synthetic benchmark with analytic ground truth is a blunt
+instrument: it will happily pay for an artifact. The 36.42 dB x2 midpoint later
+turned out to include a ghosting blend (see v0.4). Keep a metric that measures
+the artifact you care about, not just average error.
+
+---
+
+## 2026-12-15 00:23 — universal dylib with embedded shader (`f77fbb0`)
+
+`libmetal_mfg.dylib` became `arm64 + x86_64`, and the MSL source was embedded
+into the binary at build time (`build/mfg_shader_embed.h`) with a filesystem
+fallback, so `dlopen` from a Rosetta process (Wine/Unity bridge) works with no
+side-car files.
+
+```
+lipo -info build/libmetal_mfg.dylib
+→ Architectures in the fat file: x86_64 arm64
+```
+
+**Lesson.** Embedding the shader removes an entire class of "works on my
+machine" reports, at the cost of a build step (`python3` one-liner in the
+Makefile). Worth it.
+
+---
+
+## 2026-12-15 00:54 — v0.2: single-owner monotonic presenter + viewer (`460d22e`)
+
+The flicker investigation (ADR-001). Replaced "caller presents" with a
+presenter that owns the `CAMetalLayer`, runs everything on one serial GCD queue,
+keeps a 3-slot ring of private snapshots, presents in strict monotonic order,
+drops stale intermediates and paces frames with
+`presentDrawable:afterMinimumDuration:`.
+
+Also added `tools/mfg_viewer.m` (AppKit + `CAMetalLayer`, keys 1–6 switch x1–x6)
+to reproduce the artifact interactively on the 144 Hz panel.
+
+```
+x2: burst 0.206 ms | avg_PSNR 36.42
+x3: burst 0.641 ms | avg_PSNR 38.06, min 37.89
+x4: burst 0.322 ms | avg_PSNR 38.28, min 36.42
+x6: burst 0.515 ms | avg_PSNR 38.92, min 36.42
+presenter headless: 6 frames ordered (5 interp + real), violations=0,
+                    submit_cpu=1.313 ms, burst_gpu=0.055 ms
+```
+
+**Lesson.** Flicker was *ordering*, not interpolation. Three separate causes:
+two presenters, `nextDrawable` blocking with 3 drawables, and stale bursts
+finishing after newer real frames. All three disappear once one queue owns the
+layer.
+
+**Lesson.** `submit_cpu = 1.313 ms` in v0.2 was the snapshot path allocating
+textures every frame. Pre-allocating the ring in `create()` and using
+`ensure_snapshot_texture()` in v0.3 dropped it to 0.031–0.054 ms. Allocation in
+the submit path is a latency bug, not a GC problem.
+
+---
+
+## 2026-12-15 02:26 — v0.3: optical-flow fallback, hybrid MetalFX, SSIM (`867ed43`)
+
+* 5-pass GPU optical flow for sources without motion vectors
+  (quarter-res block matching ±48 px → half-res refinement → joint-bilateral
+  upsample).
+* `METAL_MFG_BACKEND_HYBRID_MTLFX`: `MTLFXFrameInterpolator` for `t = 0.5` on
+  macOS 26+, weak-linked, compute for the rest.
+* SSIM in the test suite, so a smooth-but-wrong result cannot score well.
+
+```
+x2: burst 0.183 ms (0.183) | avg_PSNR 36.42 | avg_SSIM 0.9960
+x3: burst 0.247 ms (0.123) | avg_PSNR 38.06, min 37.89 | SSIM 0.9972, min 0.9969
+x4: burst 0.406 ms (0.135) | avg_PSNR 38.28, min 36.42 | SSIM 0.9963, min 0.9960
+x6: burst 0.423 ms (0.085) | avg_PSNR 38.92, min 36.42 | SSIM 0.9971, min 0.9960
+optical flow x2 (mv=NULL, depth=NULL): burst 0.391 ms | 39.44 dB (repeat 26.72 dB) | SSIM 0.9962
+optical flow x4                   : burst 0.541 ms | 41.14 dB (repeat 29.85 dB) | SSIM 0.9963
+hybrid MTLFX x2: burst 2.631 ms | 48.62 dB | SSIM 0.9995
+hybrid MTLFX x4: burst 3.096 ms | 42.37 dB, min 39.06 | SSIM 0.9974
+presenter headless: submit_cpu=0.041 ms, burst_gpu=0.060 ms
+make test wall time: 1.02 s
+```
+
+**Lesson.** MetalFX is worth +13.9 dB at `t = 0.5` (48.62 vs 36.42) and costs
+15× the compute path (2.63 ms vs 0.18 ms). On a 144 Hz target with 6.9 ms per
+refresh that is affordable, but it is a quality option, not a default.
+
+**Lesson.** Optical flow without MVs already beats frame-repeat by +12.7 dB at
+x2 — but it has no disocclusion information at all, which is precisely what
+v0.4's anti-ghosting had to handle later.
+
+---
+
+## 2026-12-15 (after 02:26) — v0.4: anti-ghosting + MV auto-calibration + traceability
+
+Two real-game defects remained after v0.3: double silhouettes ("multiple
+character outlines") and total image breakdown when an engine fed a different MV
+convention. Both are analysed in ADR-002.
+
+### What changed
+
+1. `mfg_interpolate_frame` no longer has a 50/50 fallback. A photometric
+   consistency confidence, multiplied by a silhouette guard (3×3 MV divergence
+   cached in the prepared field's `.w`, plus the depth-edge mask), gates the
+   soft temporal blend with `smoothstep(0.30, 0.95, conf)`. Inconsistent pixels
+   take a hard single-sample path selected by depth occlusion order, then by
+   temporal proximity. The bilateral hole fill samples only the selected side.
+2. `mfg_prepare_mv` now also computes 3×3 MV divergence **once per real frame**
+   and stores it in `.w`. First draft computed it per interpolated frame and
+   cost +0.5 ms at x6 (1.03 ms, over the 0.8 ms budget); moving it into the
+   once-per-frame pass brought x6 back to 0.50 ms.
+3. `mfg_calib_probe` + `metal_mfg_calibrate_mv()` + `auto_calibrate_mv`: eight MV
+   conventions probed on the GPU in ~0.08 ms, strided (every 4th pixel),
+   reduced in threadgroup memory, no atomics, no second pass.
+4. New config fields (`auto_calibrate_mv`, `ghosting_strictness`) appended,
+   `MetalMfgStats` extended with calibration telemetry — both
+   backward-compatible with zero-initialized structs.
+5. Two new GPU regression tests, plus `docs/` (this chronicle, the architecture
+   document and two ADRs).
+
+### Measurements
+
+```
+x2: burst 0.220 ms (0.220) | avg_PSNR 34.85 | SSIM 0.9956
+x3: burst 0.309 ms (0.155) | avg_PSNR 37.11, min 37.04 | SSIM 0.9972, min 0.9969
+x4: burst 0.380 ms (0.127) | avg_PSNR 37.35, min 34.85 | SSIM 0.9961, min 0.9956
+x6: burst 0.564 ms (0.113) | avg_PSNR 38.22, min 34.85 | SSIM 0.9970, min 0.9956
+optical flow x2: burst 0.455 ms | 37.02 dB (repeat 26.72) | SSIM 0.9951
+optical flow x4: burst 0.572 ms | 39.92 dB (repeat 29.85) | SSIM 0.9959
+hybrid MTLFX x2: burst 2.736 ms | 48.70 dB | SSIM 0.9995
+hybrid MTLFX x4: burst 3.117 ms | 41.98 dB, min 38.30 | SSIM 0.9974
+MV probe: 0.08 ms warm GPU / 0.12–0.18 ms first dispatch, error 0.00259 at the
+              correct candidate vs 0.06016 for the runner-up
+presenter headless: submit_cpu=0.031–0.283 ms (load dependent), burst_gpu=0.07 ms
+make test wall time: 0.98–1.33 s (shader compilation on the first run)
+```
+
+### The v0.3 → v0.4 quality trade, stated plainly
+
+| Metric | v0.3 | v0.4 | Delta |
+|---|---|---|---|
+| x2 midpoint avg PSNR | 36.42 dB | 34.85 dB | **−1.57 dB** |
+| x4 avg PSNR | 38.28 dB | 37.35 dB | −0.93 dB |
+| x6 avg PSNR | 38.92 dB | 38.22 dB | −0.70 dB |
+| x6 burst GPU | 0.423 ms | 0.564 ms | +0.141 ms |
+| double-vision ghost pixels (60 px/frame, disocclusion mask) | 21 263 (naive 50/50 blend) | **0** | artifact removed |
+| vacated-region MSE @ `t ≥ 0.5` | 6399.7 (naive 50/50 blend) | **0.0000000** | artifact removed |
+| MV convention errors | image unusable (15.48 dB) | self-corrects to 37.35 dB | 8 conventions covered |
+
+The PSNR drop is *inside the ambiguous occlusion band*: the old blend scored
+better against a midpoint ground truth that is itself a 50/50 average of two
+surfaces. Perceptually that blend is the defect. The ghost-pixel metric moves
+from 21 263 (naive 50/50) to 0, and the masked MSE from 6399.7 (naive 50/50) to
+0. Both numbers are from the same test run (`tests/test_mfg_gpu.m`,
+anti-ghosting block), not from different configurations.
+
+### Known limitation, recorded rather than hidden
+
+At `t < 0.5` the vacated strip can show the previous frame's foreground (a stale
+silhouette, not a double image): 13.23 dB in that strip versus 108 dB at
+`t ≥ 0.5`. With only a current-frame depth buffer, the interior of a motion
+boundary band is genuinely ambiguous — see ADR-002 §5 for why temporal proximity
+is the chosen tie-break and what the proper fix is (`depth_prev` +
+`motion_vectors_prev` in the input struct).
+
+### Verification
+
+```
+make clean && make test && make viewer
+lipo -info build/libmetal_mfg.dylib
+→ Architectures in the fat file: build/libmetal_mfg.dylib are: x86_64 arm64
+```
+
+0 warnings, 0 errors under `-Wall -Wextra -Werror`; `make test` is headless,
+runs in 0.98 s, and exits non-zero on any quality, ghosting, calibration,
+ordering or timing assertion failure.
+
+---
+
+## Lessons learned (cumulative)
+
+1. **Flicker is a scheduling bug.** Every frame can be pixel-perfect and the
+   result still flickers if the display sees them out of order. Fix ownership
+   before touching shaders.
+2. **Averaging is not a fallback.** For a disoccluded pixel there is no second
+   sample to average; blending invents a surface. Hard selection plus a
+   same-side fill is the only artifact-free option.
+3. **Metrics pay for artifacts.** The synthetic PSNR benchmark rewarded 50/50
+   blending inside occlusion bands by 1.6 dB. Always add the artifact-specific
+   metric (ghost pixels, masked MSE) before declaring a quality win.
+4. **Convention guesses do not scale.** Eight candidates, one 0.1 ms probe, and
+   the class of bug disappears. Measuring beats documenting.
+5. **Cost belongs in the once-per-frame pass.** Moving MV divergence from the
+   per-interpolated-frame kernel into `mfg_prepare_mv` cut x6 from 1.03 ms to
+   0.54 ms — 5× fewer evaluations of the same quantity.
+6. **Per-frame allocation is a latency bug.** Pre-allocating ring textures took
+   `submit()` from 1.313 ms to 0.04 ms.
+7. **Trust only the reproducible number.** Timing = best of 5, quality =
+   deterministic, and historical rows are re-measured from the tagged commit
+   (worktrees) rather than recalled, so the tables above are comparable.
