@@ -385,3 +385,8 @@ lipo -info build/libmetal_mfg.dylib
 10. **A probe that cannot discriminate must not vote.** Returning `false` on a
     static frame and leaving retry flags clear turns the auto-calibrator from a
     one-shot trap into a self-healing guard.
+11. **Adaptive per-frame bursts (`b0940ba`, v0.6.1).** Allowing
+    `metal_mfg_encode_burst` to accept any `out_count ∈ [1 .. multiplier - 1]`
+    lets a host drop smoothly to `x2` (`t = 0.50` via native `MTLFXFrameInterpolator`)
+    or `x3` (`t = 0.33, 0.67`) whenever real FPS approaches the display refresh rate
+    — zero context recreation, zero stale intermediate drops.
