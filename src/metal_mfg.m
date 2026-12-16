@@ -254,17 +254,22 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
                                                                    MTLPixelFormatRGBA16Float);
         if (!mv_prepared_prev) return NULL;
 
-        uint32_t splat_w = (config->width + 1u) / 2u;
-        uint32_t splat_h = (config->height + 1u) / 2u;
+        // v1.3: quarter-resolution L2-resident splat table (480x270 @ 1080p).
+        uint32_t splat_w = (config->width + 3u) / 4u;
+        uint32_t splat_h = (config->height + 3u) / 4u;
         while (splat_w > 1023u || splat_h > 1023u) {
             splat_w = (splat_w + 1u) / 2u;
             splat_h = (splat_h + 1u) / 2u;
         }
         if (splat_w == 0u) splat_w = 1u;
         if (splat_h == 0u) splat_h = 1u;
+        // Pad the table to a multiple of 4 uints so the vectorized uint4 clear
+        // never touches past the end of the allocation.
+        const NSUInteger splat_uints = (NSUInteger)9u * (NSUInteger)splat_w *
+                                       (NSUInteger)splat_h;
+        const NSUInteger splat_uints_padded = ((splat_uints + 3u) / 4u) * 4u;
         id<MTLBuffer> splat_buf =
-            [device newBufferWithLength:(NSUInteger)9u * (NSUInteger)splat_w *
-                                        (NSUInteger)splat_h * sizeof(uint32_t)
+            [device newBufferWithLength:splat_uints_padded * sizeof(uint32_t)
                                 options:MTLResourceStorageModePrivate];
         if (!splat_buf) return NULL;
 
@@ -386,6 +391,8 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
     float strict = ctx->config.ghosting_strictness;
     if (!(strict > 0.0f)) strict = METAL_MFG_DEFAULT_GHOSTING_STRICTNESS;
     if (strict > 1.0f) strict = 1.0f;
+    // v1.3: precompute the smoothstep photometric lo/hi thresholds on the host
+    // (fields kept in the same slots to preserve the 128-byte parameter block).
     MfgParams params = {
         .width = ctx->config.width,
         .height = ctx->config.height,
@@ -395,9 +402,10 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .has_depth = inputs->depth_curr != NULL ? 1u : 0u,
         .reversed_z = ctx->config.reversed_z ? 1u : 0u,
         .mv_gain = 1.0f,
-        .ghosting_strictness = strict,
-        .mv_divergence_px = METAL_MFG_DEFAULT_MV_DIVERGENCE_PX,
-        .photometric_floor = 0.0f,
+        .ghosting_strictness = 0.100f + (0.030f - 0.100f) * strict,
+        .mv_divergence_px = METAL_MFG_DEFAULT_MV_DIVERGENCE_PX > 0.25f
+            ? METAL_MFG_DEFAULT_MV_DIVERGENCE_PX : 0.25f,
+        .photometric_floor = 0.300f + (0.090f - 0.300f) * strict,
         .has_depth_prev = inputs->depth_prev != NULL ? 1u : 0u,
         .has_mv_prev = 0u,
         .accel_damping = 0.45f,
@@ -679,10 +687,17 @@ static void encode_splat_dispatch(
     MTLSize grid = MTLSizeMake(ctx->splat_w, ctx->splat_h, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
 
-    [enc setComputePipelineState:ctx->pso_splat_clear];
-    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-    [enc setBuffer:ctx->splat_buf offset:0 atIndex:1];
-    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    // v1.3: one 1D uint4 clear thread per 4 table entries (4x fewer threads +
+    // vectorized 128-bit stores), dispatched inside the same compute encoder.
+    const uint32_t total_uints = out_count * ctx->splat_w * ctx->splat_h;
+    const uint32_t clear_threads = (total_uints + 3u) / 4u;
+    if (clear_threads > 0u) {
+        [enc setComputePipelineState:ctx->pso_splat_clear];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+        [enc setBuffer:ctx->splat_buf offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(clear_threads, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     [enc setComputePipelineState:ctx->pso_splat_mv_burst];
@@ -720,6 +735,7 @@ static void encode_interp_dispatch_ex(
     [enc setTexture:out_color atIndex:3];
     [enc setTexture:depth_tex atIndex:4];
     [enc setTexture:depth_prev_tex atIndex:5];
+    [enc setTexture:ctx->mv_prepared atIndex:15];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
     [enc setBuffer:ctx->splat_buf offset:0 atIndex:2];
@@ -780,6 +796,7 @@ static void encode_interp_burst_dispatch(
     }
     [enc setTexture:depth_tex atIndex:12];
     [enc setTexture:depth_prev_tex atIndex:13];
+    [enc setTexture:ctx->mv_prepared atIndex:15];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
     [enc setBuffer:ctx->splat_buf offset:0 atIndex:2];
@@ -858,6 +875,7 @@ static void encode_extrap_dispatch(
     [enc setTexture:depth_tex atIndex:4];
     [enc setTexture:depth_prev_tex atIndex:5];
     [enc setTexture:ctx->mv_prepared_prev atIndex:6];
+    [enc setTexture:ctx->mv_prepared atIndex:15];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
     [enc setBuffer:cut_buf offset:sizeof(MfgCutState) atIndex:2];
@@ -910,6 +928,7 @@ static void encode_extrap_burst_dispatch(
     [enc setTexture:depth_tex atIndex:12];
     [enc setTexture:depth_prev_tex atIndex:13];
     [enc setTexture:ctx->mv_prepared_prev atIndex:14];
+    [enc setTexture:ctx->mv_prepared atIndex:15];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
     [enc setBuffer:cut_buf offset:sizeof(MfgCutState) atIndex:2];

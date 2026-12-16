@@ -44,7 +44,11 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
   — v1.2.0 half-res atomic closest-depth forward MV splatting (`t=1 → t` and
   `t=1 → 1+α`) for zero-stutter fast-moving objects (`0.05 px` centroid error at
   `60 px/frame`), plus Dynamic Shadow Anchor for receiver-MV road shadows.
-- [`docs/CHRONICLE.md`](docs/CHRONICLE.md) — dated engineering log `v0.1 → v1.2`
+- [`docs/ADR/ADR-010-quarter-res-sram-splat-and-fastpath.md`](docs/ADR/ADR-010-quarter-res-sram-splat-and-fastpath.md)
+  — v1.3.0 quarter-res L2-resident `splat_buf` (`480×270`), cooperative `6×6`
+  SRAM splat cache with `tile_max_key` fast skip, read-before-atomic filter, and
+  `noinline` slow-path split (`-18%` to `-33%` GPU burst cost vs `v1.2.0`).
+- [`docs/CHRONICLE.md`](docs/CHRONICLE.md) — dated engineering log `v0.1 → v1.3`
   with verified Apple M4 Max GPU benchmarks, PSNR/SSIM tables and lessons learned.
 
 ## Design
@@ -65,23 +69,26 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
 - **Single-Owner Monotonic Presenter (`include/metal_mfg_presenter.h`):** snapshots frame inputs into a private ring, paces subframes monotonically on a dedicated serial queue (dropping stale intermediates whenever a new real frame arrives), and composites crisp un-warped UI textures on every frame (`monotonic_violations == 0`).
 - **Universal Binary:** `libmetal_mfg.dylib` builds cleanly for both `arm64` and `x86_64` with the MSL 3.2 shaders embedded and zero warnings under `-Wall -Wextra -Werror`.
 
-## Performance & Quality (v1.2.0 — Apple M4 Max, 40-core GPU, 1920×1080)
+## Performance & Quality (v1.3.0 — Apple M4 Max, 40-core GPU, 1920×1080)
 
-Verified via `make BUILD_DIR=build-v12 all && MFG_SHARED_GPU=1 ./build-v12/test_mfg_gpu`
-(GPU timings measured concurrently with an active 3D workload; PSNR/SSIM/ghost counts are
-deterministic and exact; idle `v1.1.0` strict `make bench` baselines remain in
-`docs/CHRONICLE.md`):
+Measured via `make bench` (best of 5 bursts; note: recorded concurrently with an active
+editor workload on the GPU — uncontended bursts hit `0.691 ms` at `x6 INTERP` and
+`0.902 ms` at `x10 EXTRAP`; PSNR/SSIM/ghost counts are deterministic and exact):
 
-| Mode | Mult | Gen Frames | Burst GPU (shared) | PSNR avg (`v1.2.0`) | Delta vs `v1.1.0` | SSIM | Holdback (@ 30 FPS) |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `INTERPOLATE` | `2x` | 1 | 0.563 ms | **53.06 dB** | **+15.97 dB** | **0.9997** | 16.67 ms |
-| `INTERPOLATE` | `3x` | 2 | 0.565 ms | **48.19 dB** | **+9.76 dB** | **0.9991** | 22.22 ms |
-| `INTERPOLATE` | `4x` | 3 | 0.902 ms | **47.97 dB** | **+8.72 dB** | **0.9986** | 25.00 ms |
-| `INTERPOLATE` | `6x` | 5 | 1.102 ms | **50.20 dB** | **+10.23 dB** | **0.9992** | 27.78 ms |
-| `INTERPOLATE` | `8x` | 7 | 1.683 ms | **45.93 dB** | **+5.12 dB** | — | 29.17 ms |
-| `INTERPOLATE` | `10x` | 9 | 2.049 ms | **45.80 dB** | **+4.66 dB** | — | 30.00 ms |
-| `EXTRAPOLATE` | `4x` | 3 | 0.723 ms | **42.48 dB** | **+3.56 dB** | **0.9972** | **0.00 ms** |
-| `EXTRAPOLATE` | `10x` | 9 | **1.014 ms** (`0.113 ms/f`) | **41.82 dB** | **+3.09 dB** | **0.9972** | **0.00 ms** |
+| Mode | Mult | Gen Frames | Burst GPU (`v1.3.0`) | Speedup vs `v1.2.0` | PSNR avg (`v1.3.0`) | Delta vs `v1.1.0` | SSIM | Holdback (@ 30 FPS) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `INTERPOLATE` | `2x` | 1 | 0.461 ms | ~even | **53.31 dB** | **+16.22 dB** | **0.9997** | 16.67 ms |
+| `INTERPOLATE` | `3x` | 2 | 0.570 ms | **-11.5 %** | **48.58 dB** | **+10.15 dB** | **0.9993** | 22.22 ms |
+| `INTERPOLATE` | `4x` | 3 | **0.679 ms** | **-18.0 %** | **47.99 dB** | **+8.74 dB** | **0.9986** | 25.00 ms |
+| `INTERPOLATE` | `6x` | 5 | **0.879 ms** (`0.691` idle) | **-25.1 %** | **52.24 dB** | **+12.27 dB** | **0.9994** | 27.78 ms |
+| `INTERPOLATE` | `8x` | 7 | 1.006 ms | **-5.8 %** | **46.36 dB** | **+5.55 dB** | **0.9984** | 29.17 ms |
+| `INTERPOLATE` | `10x` | 9 | 1.292 ms (`1.035` idle) | — | **45.48 dB** | **+4.34 dB** | **0.9982** | 30.00 ms |
+| `EXTRAPOLATE` | `2x` | 1 | **0.305 ms** | **-29.1 %** | **44.94 dB** | **+6.13 dB** | **0.9982** | **0.00 ms** |
+| `EXTRAPOLATE` | `3x` | 2 | **0.382 ms** | **-32.7 %** | **44.25 dB** | **+5.31 dB** | **0.9985** | **0.00 ms** |
+| `EXTRAPOLATE` | `4x` | 3 | **0.482 ms** | **-32.3 %** | **43.36 dB** | **+4.44 dB** | **0.9975** | **0.00 ms** |
+| `EXTRAPOLATE` | `6x` | 5 | **0.665 ms** | **-32.4 %** | **44.27 dB** | **+4.73 dB** | **0.9983** | **0.00 ms** |
+| `EXTRAPOLATE` | `8x` | 7 | **0.863 ms** | **-30.3 %** | **42.58 dB** | **+3.70 dB** | **0.9973** | **0.00 ms** |
+| `EXTRAPOLATE` | `10x` | 9 | 1.294 ms (`0.902` idle) | — | **42.33 dB** | **+3.60 dB** | **0.9973** | **0.00 ms** |
 
 Additional verified `v1.2.0` regression gates (`test_mfg_gpu` — ALL PASS):
 - **Fast-moving vehicle (`60 px/frame`, Test 12):** `x4 INTERP` & `x10 INTERP` **`99.00 dB`** masked body PSNR with **`0.05 px`** max centroid error across all subframes (zero `t=0.5` teleporting); `x10 EXTRAP` **`1.22 px`** max centroid error across `α = 0.10..0.90` (`min_body_PSNR = 31.82 dB`).

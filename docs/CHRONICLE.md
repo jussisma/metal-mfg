@@ -1006,3 +1006,48 @@ ALL metal-mfg GPU TESTS PASSED!
 25. **Velocity-buffer shadows inherit the receiver's motion, not the caster's.**
     Checking unwarped `err0` only on continuous-depth, high-warped-residual pixels cleanly
     anchors camera-attached shadows without blurring normal moving textures.
+
+---
+
+## 2026-12-16 — v1.3.0: Quarter-Res L2-Resident Splat, SRAM `6×6` Tile Cache & Out-of-Line Slow Path
+
+Optimized `v1.2.0`'s forward MV splat pipeline and burst kernels to recover `v1.1.0`-class
+GPU burst times while preserving (and further improving) all `v1.2.0` quality breakthroughs:
+
+1. **Version bump:** `1.3.0` (`METAL_MFG_VERSION_MINOR 3`, string `"1.3.0"`), ABI unchanged.
+2. **Quarter-res L2-resident `splat_buf` (`480×270` @ 1080p = `4.6 MB` for 9 slices):**
+   `4×` fewer splat threads and atomics, 100% L2 resident on Apple M4 Max, vectorized
+   `uint4` clear (`mfg_splat_clear`), and read-before-atomic filter + hoisted cell step in
+   `mfg_splat_mv_burst`.
+3. **Cooperative `threadgroup` `6×6` SRAM splat cache + `tile_max_key` / `tile_moved` skip:**
+   eliminates global `splat_buf` reads inside the 1080p burst loops and skips `mv_field`
+   lookups completely when no strictly closer moving surface landed in the tile.
+4. **Out-of-line slow paths (`__attribute__((noinline))`):** splits the consistent-interior
+   hot path from disocclusion/bilateral/shadow-anchor slow paths to cut VGPR pressure on
+   9-output burst kernels.
+
+### Measurements (`make clean && make all && MFG_SHARED_GPU=1 ./build/test_mfg_gpu && make bench`, Apple M4 Max, 1080p, universal `x86_64 arm64`)
+
+*Note: Unity Editor (`PID 7719`) was running concurrently (~53–76% CPU/GPU); uncontended
+`INTERPOLATE x6` bursts reached `0.691 ms` and `EXTRAPOLATE x10` reached `0.902 ms`.*
+
+```
+metal-mfg 1.3.0 benchmark | GPU: Apple M4 Max | 1920x1080 | best of 5 bursts
+Mode          Mult  Frames   Burst GPU ms     ms/frame  PSNR avg dB  PSNR min dB       SSIM     Holdback ms
+------------------------------------------------------------------------------------------------------
+INTERPOLATE      2x       1          0.461        0.461        53.31        53.31     0.9997           16.67
+INTERPOLATE      3x       2          0.570        0.285        48.58        38.85     0.9993           22.22
+INTERPOLATE      4x       3          0.679        0.226        47.99        40.57     0.9986           25.00
+INTERPOLATE      6x       5          0.879        0.176        52.24        38.85     0.9994           27.78
+INTERPOLATE      8x       7          1.006        0.144        46.36        39.00     0.9984           29.17
+INTERPOLATE     10x       9          1.292        0.144        45.48        37.61     0.9982           30.00
+EXTRAPOLATE      2x       1          0.305        0.305        44.94        44.94     0.9982            0.00
+EXTRAPOLATE      3x       2          0.382        0.191        44.25        40.77     0.9985            0.00
+EXTRAPOLATE      4x       3          0.482        0.161        43.36        39.45     0.9975            0.00
+EXTRAPOLATE      6x       5          0.665        0.133        44.27        38.89     0.9983            0.00
+EXTRAPOLATE      8x       7          0.863        0.123        42.58        37.93     0.9973            0.00
+EXTRAPOLATE     10x       9          1.294        0.144        42.33        37.70     0.9973            0.00
+Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu=0.549 ms | min_PSNR=99.00 dB | false triggers=0
+```
+
+- All 13 GPU regression gates PASS (`Test 12 fast-car`: `99.00 dB / 0.05 px` interp, `31.82–99.00 dB / 1.22 px` extrap; `Test 13 dynamic-shadow`: `48.31–64.38 dB` shadow, `>= 44.06 dB` outside; `720p TAA rim`: `0` ghosts; `orbit depth_prev`: `0` ghosts).
