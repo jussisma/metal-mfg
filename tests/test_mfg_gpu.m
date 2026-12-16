@@ -201,6 +201,88 @@ static void render_orbit_scene(
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1.1: 720p depth + 1080p TAA silhouette rim fast orbit (50 px/frame).
+// Color is 1920x1080 while depth_prev/depth_curr are 1280x720 (1.5x lower
+// resolution). The stationary dark 1080p foreground color extends 2 pixels
+// outside the 720p depth mask on every side, simulating TAA / alpha-tested
+// hair and anti-aliased outline pixels whose colour is foreground but whose
+// lower-resolution depth says background. The bright background orbits
+// horizontally at 50 px/frame. Single-tap depth leaks a dark floating 1-2 px
+// rim at (1-t)*50 and t*50 px from the silhouette; the closest-depth rim guard
+// and two-sided bilateral fill must reject it.
+// ---------------------------------------------------------------------------
+#define TAA_RIM_BG_DX 50.0f
+#define TAA_RIM_FG_X0 808u
+#define TAA_RIM_FG_X1 1112u
+#define TAA_RIM_FG_Y0 298u
+#define TAA_RIM_FG_Y1 902u
+// 720p texels [540..740) x [200..600) map through nearest sampling onto the
+// exact 1080p full-res rectangle [810..1110) x [300..900).
+#define TAA_RIM_DEPTH_X0 540u
+#define TAA_RIM_DEPTH_X1 740u
+#define TAA_RIM_DEPTH_Y0 200u
+#define TAA_RIM_DEPTH_Y1 600u
+
+static inline bool taa_rim_color_fg(uint32_t x, uint32_t y) {
+    return x >= TAA_RIM_FG_X0 && x < TAA_RIM_FG_X1 &&
+           y >= TAA_RIM_FG_Y0 && y < TAA_RIM_FG_Y1;
+}
+
+static void render_taa_rim_color(uint8_t *rgba, uint32_t w, uint32_t h, float t) {
+    const float shift = t * TAA_RIM_BG_DX;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = ((size_t)y * w + x) * 4;
+            float r, g, b;
+            if (taa_rim_color_fg(x, y)) {
+                // Stationary dark silhouette with tiny internal variation.
+                float u = (float)(x - TAA_RIM_FG_X0) / (float)(TAA_RIM_FG_X1 - TAA_RIM_FG_X0);
+                float v = (float)(y - TAA_RIM_FG_Y0) / (float)(TAA_RIM_FG_Y1 - TAA_RIM_FG_Y0);
+                r = 0.055f + 0.012f * sinf(u * 7.0f + v * 4.0f);
+                g = 0.060f + 0.010f * cosf(v * 6.0f);
+                b = 0.070f + 0.012f * sinf(u * 5.0f);
+            } else {
+                // Bright, smooth textured background orbiting 50 px/frame.
+                float bx = (float)x - shift;
+                float a = 0.5f + 0.5f * sinf(bx * 0.022f) * cosf((float)y * 0.026f);
+                float c = 0.5f + 0.5f * sinf(bx * 0.017f + (float)y * 0.019f);
+                r = 0.80f + 0.14f * a;
+                g = 0.83f + 0.12f * c;
+                b = 0.78f + 0.14f * a;
+            }
+            rgba[idx + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx + 3] = 255;
+        }
+    }
+}
+
+static void render_taa_rim_depth(float *depth, uint32_t dw, uint32_t dh) {
+    for (uint32_t y = 0; y < dh; ++y) {
+        for (uint32_t x = 0; x < dw; ++x) {
+            bool fg = x >= TAA_RIM_DEPTH_X0 && x < TAA_RIM_DEPTH_X1 &&
+                      y >= TAA_RIM_DEPTH_Y0 && y < TAA_RIM_DEPTH_Y1;
+            // Reversed-Z 1/z: foreground at z=2 m (0.5), background at z=20 m (0.05).
+            depth[(size_t)y * dw + x] = fg ? 0.5f : 0.05f;
+        }
+    }
+}
+
+static void render_taa_rim_mv(float *mv_rg, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = ((size_t)y * w + x) * 2;
+            // Color foreground (including the 2 px TAA rim) is stationary;
+            // background moves right by 50 px from prev to curr.
+            bool fg = taa_rim_color_fg(x, y);
+            mv_rg[idx + 0] = fg ? 0.0f : (-TAA_RIM_BG_DX / (float)w);
+            mv_rg[idx + 1] = 0.0f;
+        }
+    }
+}
+
 // Accelerating (quadratic) camera pan for v0.8 2nd-order extrapolation testing.
 // Frame time t is in real-frame units; content translates by pos(t) and the MV
 // supplied at time t is the exact curr(t) -> prev(t-1) UV delta.
@@ -797,6 +879,11 @@ int main(void) {
                             return 45;
                         }
                     }
+                    if (M == 4 && avg_psnr < 43.5) {
+                        fprintf(stderr, "FAIL: hybrid MTLFX x4 avg_PSNR too low (%.2f dB < 43.5 dB)\n",
+                                avg_psnr);
+                        return 106;
+                    }
                     if (min_psnr < 30.0) {
                         fprintf(stderr, "FAIL: hybrid MTLFX x%u PSNR too low (%.2f dB)\n", M, min_psnr);
                         return 23;
@@ -1351,6 +1438,182 @@ int main(void) {
             free(o_depth_prev);
             free(o_depth_curr);
             free(o_mv);
+        }
+
+        // ---- v1.1: 720p depth + 1080p TAA silhouette rim fast orbit (50 px/frame) ----
+        {
+            const uint32_t RW = 1920, RH = 1080;
+            const uint32_t RDW = 1280, RDH = 720;
+            const uint32_t RM = 4, RGN = 3;
+            uint8_t *r_prev = malloc((size_t)RW * RH * 4);
+            uint8_t *r_curr = malloc((size_t)RW * RH * 4);
+            uint8_t *r_gt = malloc((size_t)RW * RH * 4);
+            uint8_t *r_out = malloc((size_t)RW * RH * 4);
+            float *r_depth_prev = malloc((size_t)RDW * RDH * sizeof(float));
+            float *r_depth_curr = malloc((size_t)RDW * RDH * sizeof(float));
+            float *r_mv = malloc((size_t)RW * RH * 2 * sizeof(float));
+            render_taa_rim_color(r_prev, RW, RH, 0.0f);
+            render_taa_rim_color(r_curr, RW, RH, 1.0f);
+            render_taa_rim_depth(r_depth_prev, RDW, RDH);
+            render_taa_rim_depth(r_depth_curr, RDW, RDH);
+            render_taa_rim_mv(r_mv, RW, RH);
+
+            MTLTextureDescriptor *r_rgba_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                   width:RW height:RH mipmapped:NO];
+            r_rgba_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            r_rgba_desc.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *r_depth_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                   width:RDW height:RDH mipmapped:NO];
+            r_depth_desc.usage = MTLTextureUsageShaderRead;
+            r_depth_desc.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *r_mv_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:RW height:RH mipmapped:NO];
+            r_mv_desc.usage = MTLTextureUsageShaderRead;
+            r_mv_desc.storageMode = MTLStorageModeShared;
+
+            id<MTLTexture> r_tex_prev = [device newTextureWithDescriptor:r_rgba_desc];
+            id<MTLTexture> r_tex_curr = [device newTextureWithDescriptor:r_rgba_desc];
+            id<MTLTexture> r_tex_depth_prev = [device newTextureWithDescriptor:r_depth_desc];
+            id<MTLTexture> r_tex_depth_curr = [device newTextureWithDescriptor:r_depth_desc];
+            id<MTLTexture> r_tex_mv = [device newTextureWithDescriptor:r_mv_desc];
+            MTLRegion r_region = MTLRegionMake2D(0, 0, RW, RH);
+            MTLRegion r_dregion = MTLRegionMake2D(0, 0, RDW, RDH);
+            [r_tex_prev replaceRegion:r_region mipmapLevel:0 withBytes:r_prev bytesPerRow:RW * 4];
+            [r_tex_curr replaceRegion:r_region mipmapLevel:0 withBytes:r_curr bytesPerRow:RW * 4];
+            [r_tex_depth_prev replaceRegion:r_dregion mipmapLevel:0 withBytes:r_depth_prev bytesPerRow:RDW * sizeof(float)];
+            [r_tex_depth_curr replaceRegion:r_dregion mipmapLevel:0 withBytes:r_depth_curr bytesPerRow:RDW * sizeof(float)];
+            [r_tex_mv replaceRegion:r_region mipmapLevel:0 withBytes:r_mv bytesPerRow:RW * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs r_inputs = {
+                .color_prev = (__bridge void *)r_tex_prev,
+                .color_curr = (__bridge void *)r_tex_curr,
+                .depth_curr = (__bridge void *)r_tex_depth_curr,
+                .motion_vectors = (__bridge void *)r_tex_mv,
+                .depth_prev = (__bridge void *)r_tex_depth_prev,
+            };
+            const MetalMfgBackend r_backends[2] = {
+                METAL_MFG_BACKEND_COMPUTE_WARP,
+                METAL_MFG_BACKEND_HYBRID_MTLFX,
+            };
+            const char *r_backend_names[2] = {"INTERPOLATE x4", "Hybrid MTLFX x4"};
+            for (int rb = 0; rb < 2; ++rb) {
+                MetalMfgConfig rcfg = {
+                    .width = RW,
+                    .height = RH,
+                    .multiplier = RM,
+                    .backend = r_backends[rb],
+                    .mv_scale_x = 1.0f,
+                    .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                };
+                MetalMfgContext *rctx = metal_mfg_create((__bridge void *)device, &rcfg);
+                if (!rctx) {
+                    fprintf(stderr, "FAIL: 720p-depth TAA rim context create failed (%s)\n",
+                            r_backend_names[rb]);
+                    return 100;
+                }
+                id<MTLTexture> routs[5];
+                void *rout_ptrs[5];
+                for (uint32_t i = 0; i < RGN; ++i) {
+                    routs[i] = [device newTextureWithDescriptor:r_rgba_desc];
+                    rout_ptrs[i] = (__bridge void *)routs[i];
+                }
+                id<MTLCommandBuffer> rcb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(rctx, (__bridge void *)rcb, &r_inputs,
+                                            rout_ptrs, RGN)) {
+                    fprintf(stderr, "FAIL: 720p-depth TAA rim burst encode failed (%s)\n",
+                            r_backend_names[rb]);
+                    return 101;
+                }
+                [rcb commit];
+                [rcb waitUntilCompleted];
+                MetalMfgStats rstats;
+                metal_mfg_get_stats(rctx, &rstats);
+                if (rb == 1 && rstats.active_backend != METAL_MFG_BACKEND_HYBRID_MTLFX) {
+                    printf("  %s (720p depth, 1080p TAA rim, 50 px/frame): unavailable on this device/format — skipped gracefully\n",
+                           r_backend_names[rb]);
+                    metal_mfg_destroy(rctx);
+                    continue;
+                }
+                for (uint32_t i = 0; i < RGN; ++i) {
+                    float t = (float)(i + 1u) / (float)RM;
+                    render_taa_rim_color(r_gt, RW, RH, t);
+                    [routs[i] getBytes:r_out bytesPerRow:RW * 4
+                           fromRegion:r_region mipmapLevel:0];
+                    uint64_t zone_px = 0, ghost_px = 0, naive_px = 0;
+                    double mse = 0.0;
+                    const double shift = t * TAA_RIM_BG_DX;
+                    for (uint32_t y = 320; y < 880; ++y) {
+                        for (int zone = 0; zone < 2; ++zone) {
+                            uint32_t x0 = (zone == 0)
+                                ? (TAA_RIM_FG_X0 - 40u) : (TAA_RIM_FG_X1 + 4u);
+                            uint32_t x1 = (zone == 0)
+                                ? (TAA_RIM_FG_X0 - 4u) : (TAA_RIM_FG_X1 + 40u);
+                            for (uint32_t x = x0; x <= x1; ++x) {
+                                size_t idx = ((size_t)y * RW + x) * 4;
+                                double se = 0.0;
+                                for (int c = 0; c < 3; ++c) {
+                                    double d = (double)r_out[idx + c] - (double)r_gt[idx + c];
+                                    se += d * d;
+                                }
+                                mse += se;
+                                zone_px++;
+                                double luma_out = 0.299 * r_out[idx + 0] +
+                                                  0.587 * r_out[idx + 1] +
+                                                  0.114 * r_out[idx + 2];
+                                if (luma_out < 128.0) ghost_px++;
+                                // Sensitivity check: does any single-side warp
+                                // (prev at x - t*50 or curr at x + (1-t)*50)
+                                // land on the stationary dark foreground rim?
+                                int xp = (int)lroundf((float)x - (float)shift);
+                                int xc = (int)lroundf((float)x + (float)(TAA_RIM_BG_DX - shift));
+                                bool hit_prev = (xp >= 0 && xp < (int)RW && taa_rim_color_fg((uint32_t)xp, y));
+                                bool hit_curr = (xc >= 0 && xc < (int)RW && taa_rim_color_fg((uint32_t)xc, y));
+                                if (hit_prev || hit_curr) naive_px++;
+                            }
+                        }
+                    }
+                    double zone_psnr = 10.0 * log10((255.0 * 255.0) /
+                                                    fmax(mse / ((double)zone_px * 3.0), 1e-6));
+                    printf("  %s (720p depth, 1080p TAA rim, 50 px/frame) t=%.2f: "
+                           "zone_px=%llu | floating_rim_ghost_pixels=%llu (naive_rim_candidates=%llu) | zone_PSNR=%.2f dB\n",
+                           r_backend_names[rb], (double)t,
+                           (unsigned long long)zone_px,
+                           (unsigned long long)ghost_px,
+                           (unsigned long long)naive_px,
+                           zone_psnr);
+                    if (zone_px < 500) {
+                        fprintf(stderr, "FAIL: TAA rim zone mask too small (%llu px)\n",
+                                (unsigned long long)zone_px);
+                        return 102;
+                    }
+                    if (naive_px == 0) {
+                        fprintf(stderr, "FAIL: TAA rim ghost metric insensitive (naive candidates=0)\n");
+                        return 103;
+                    }
+                    if (ghost_px != 0) {
+                        fprintf(stderr, "FAIL: %llu floating rim ghost pixels at t=%.2f (%s)\n",
+                                (unsigned long long)ghost_px, (double)t, r_backend_names[rb]);
+                        return 104;
+                    }
+                    if (zone_psnr < 45.0) {
+                        fprintf(stderr, "FAIL: TAA rim zone PSNR too low at t=%.2f (%s): %.2f dB\n",
+                                (double)t, r_backend_names[rb], zone_psnr);
+                        return 105;
+                    }
+                }
+                metal_mfg_destroy(rctx);
+            }
+            free(r_prev);
+            free(r_curr);
+            free(r_gt);
+            free(r_out);
+            free(r_depth_prev);
+            free(r_depth_curr);
+            free(r_mv);
         }
 
         // ---- Headless presenter monotonic ordering / stale-drop unit check ----

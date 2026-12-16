@@ -21,7 +21,9 @@ struct MfgParams {
     float out_t[9];            // v1.0: exact host-computed burst timestamps
     uint out_count;            // v1.0: number of burst outputs (1..9)
     uint _pad_burst;
+    float t_full;              // v1.1: global output timestamp in (0,1); 0 -> legacy t
 };
+static_assert(sizeof(MfgParams) == 112, "MfgParams layout must match src/metal_mfg.m");
 
 struct MfgFlowParams {
     uint full_w;
@@ -770,26 +772,24 @@ static inline float3 mfg_interpolate_pixel(
     float2 mv0 = mv_s0.xy * p.mv_gain;
     bool has_depth_ref = (p.has_depth != 0u);
     bool rev_z_ref = (p.reversed_z != 0u);
-    float d_here_ref = has_depth_ref ? depth_tex.sample(nea, uv).x : 0.0f;
+    float t_full = (p.t_full > 0.0f) ? p.t_full : t;
     float mv0_len2 = dot(mv0, mv0);
 
-    float2 uv_curr_est0 = clamp(uv - (1.0f - t) * mv0, float2(0.0f), float2(1.0f));
+    // Exact t=1.0 depth coordinate of this output pixel. The prepared MV field
+    // mv_s0.xy is already the full-interval displacement (mv_local / mv_gain).
+    float2 uv_curr_est0 = clamp(uv - (1.0f - t_full) * mv_s0.xy,
+                                float2(0.0f), float2(1.0f));
     float4 mv_s1 = mv_field.sample(lin, uv_curr_est0);
-    if (has_depth_ref) {
-        float d_e0 = depth_tex.sample(nea, uv_curr_est0).x;
-        float rthresh = max(0.004f, 0.03f * max(abs(d_here_ref), abs(d_e0)));
-        bool e0_closer = rev_z_ref ? (d_e0 > d_here_ref + rthresh) : (d_e0 < d_here_ref - rthresh);
-        float2 mv1_cand = mv_s1.xy * p.mv_gain;
-        // Never let a background pixel's refinement step steal a stationary/slower
-        // foreground character's MV (prevents speed-proportional phantom contours).
-        if (e0_closer && dot(mv1_cand, mv1_cand) < mv0_len2 * 0.90f) {
-            mv_s1 = mv_s0;
-        }
-    }
     float2 mv1 = mv_s1.xy * p.mv_gain;
     float4 mv_s2 = mv_s1;
     if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) {
-        float2 uv_curr_est1 = clamp(uv - (1.0f - t) * mv1, float2(0.0f), float2(1.0f));
+        // v1.1 hot-path: the refinement depth checks only matter when the
+        // neighbourhood MV actually differs from the center MV. On constant-MV
+        // interiors both steps are guaranteed no-ops, so skip both depth taps.
+        float d_here_ref = has_depth_ref
+            ? depth_tex.sample(nea, uv_curr_est0).x : 0.0f;
+        float2 uv_curr_est1 = clamp(uv - (1.0f - t_full) * mv_s1.xy,
+                                    float2(0.0f), float2(1.0f));
         float4 mv_s2_cand = mv_field.sample(lin, uv_curr_est1);
         bool reject_s2 = false;
         if (has_depth_ref) {
@@ -814,6 +814,17 @@ static inline float3 mfg_interpolate_pixel(
 
     float2 uv_prev_c = clamp(uv_prev, float2(0.0f), float2(1.0f));
     float2 uv_curr_c = clamp(uv_curr, float2(0.0f), float2(1.0f));
+    // Depth textures live on the full-interval endpoints: depth_prev at t=0.0
+    // and depth_curr at t=1.0. For legacy full-interval interpolation the depth
+    // coordinates equal the color coordinates; hierarchical x4 half-steps
+    // (t_full = 0.25 / 0.75, mv_gain = 0.5) use the full-interval MV.
+    float2 uv_d_prev = uv_prev_c;
+    float2 uv_d_curr = uv_curr_c;
+    if (p.t_full > 0.0f) {
+        float2 mv_full = mv_s2.xy;
+        uv_d_prev = clamp(uv + p.t_full * mv_full, float2(0.0f), float2(1.0f));
+        uv_d_curr = clamp(uv - (1.0f - p.t_full) * mv_full, float2(0.0f), float2(1.0f));
+    }
 
     float4 c_prev = color_prev.sample(lin, uv_prev_c);
     float4 c_curr = color_curr.sample(lin, uv_curr_c);
@@ -871,13 +882,13 @@ static inline float3 mfg_interpolate_pixel(
         bool depth_ready = false;
         if (has_depth && soft < 0.995f) {
             depth_ready = true;
-            d_curr = depth_tex.sample(nea, uv_curr_c).x;
+            d_curr = depth_tex.sample(nea, uv_d_curr).x;
             float d_near = d_curr;
             float d_far = d_curr;
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
-                    float2 nuv = clamp(uv_curr_c + float2(float(dx), float(dy)) * inv_size,
+                    float2 nuv = clamp(uv_d_curr + float2(float(dx), float(dy)) * inv_size,
                                        float2(0.0f), float2(1.0f));
                     float dn = depth_tex.sample(nea, nuv).x;
                     if (reversed_z) {
@@ -912,8 +923,8 @@ static inline float3 mfg_interpolate_pixel(
             // hair/silhouette edges (especially with lower-res depth, e.g. 720p ->
             // 1080p) from slipping past a single-tap depth test and projecting a
             // thin floating outline at distance (1-t)*bg_mv on fast camera pans.
-            float dp = depth_prev_tex.sample(nea, uv_prev_c).x;
-            float dc = depth_ready ? d_curr : depth_tex.sample(nea, uv_curr_c).x;
+            float dp = depth_prev_tex.sample(nea, uv_d_prev).x;
+            float dc = depth_ready ? d_curr : depth_tex.sample(nea, uv_d_curr).x;
             if (inconsistency > 0.01f || guard > 0.01f) {
                 const float2 rim_off[8] = {
                     float2(-1.0f,  0.0f), float2( 1.0f,  0.0f),
@@ -923,8 +934,8 @@ static inline float3 mfg_interpolate_pixel(
                 };
                 for (uint ri = 0u; ri < 8u; ++ri) {
                     float2 off = rim_off[ri] * inv_size;
-                    float dpn = depth_prev_tex.sample(nea, clamp(uv_prev_c + off, float2(0.0f), float2(1.0f))).x;
-                    float dcn = depth_tex.sample(nea, clamp(uv_curr_c + off, float2(0.0f), float2(1.0f))).x;
+                    float dpn = depth_prev_tex.sample(nea, clamp(uv_d_prev + off, float2(0.0f), float2(1.0f))).x;
+                    float dcn = depth_tex.sample(nea, clamp(uv_d_curr + off, float2(0.0f), float2(1.0f))).x;
                     dp = reversed_z ? max(dp, dpn) : min(dp, dpn);
                     dc = reversed_z ? max(dc, dcn) : min(dc, dcn);
                 }
@@ -963,8 +974,11 @@ static inline float3 mfg_interpolate_pixel(
                 filled = mfg_bilateral_fill(color_curr, depth_tex, uv_curr_c, inv_size,
                                             c_curr.rgb, d_curr, depth_ready, fill_bg, reversed_z);
             } else {
-                filled = mfg_bilateral_fill(color_prev, depth_tex, uv_prev_c, inv_size,
-                                            c_prev.rgb, 0.0f, false, false, reversed_z);
+                float d_prev_center = has_depth_prev
+                    ? depth_prev_tex.sample(nea, uv_prev_c).x : 0.0f;
+                filled = mfg_bilateral_fill(color_prev, depth_prev_tex, uv_prev_c, inv_size,
+                                            c_prev.rgb, d_prev_center, has_depth_prev,
+                                            curr_is_fg_edge, reversed_z);
             }
             result_rgb = mix(result_rgb, filled, saturate(hole * 0.85f));
         }
@@ -1132,31 +1146,36 @@ static inline float3 mfg_extrapolate_pixel(
     const float mv0_len2 = dot(mv0, mv0);
     const float2 uv_s0 = clamp(uv + alpha * mv0, float2(0.0f), float2(1.0f));
     float4 mv_s1 = mv_field.sample(lin, uv_s0);
-    if (has_depth) {
-        const float d_e0 = depth_tex.sample(nea, uv_s0).x;
-        const float rthresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_e0)));
-        const bool e0_closer = reversed_z ? (d_e0 > d_here + rthresh) : (d_e0 < d_here - rthresh);
-        const float2 mv1_c = mv_s1.xy * p.mv_gain;
-        if (e0_closer && dot(mv1_c, mv1_c) < mv0_len2 * 0.90f) {
-            mv_s1 = mv_s0;
-        }
-    }
     const float2 mv1 = mv_s1.xy * p.mv_gain;
     float4 mv_s2 = mv_s1;
     if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) {
-        const float2 uv_s1 = clamp(uv + alpha * mv1, float2(0.0f), float2(1.0f));
-        const float4 mv_s2_c = mv_field.sample(lin, uv_s1);
-        bool reject_s2 = false;
+        bool reject_s1 = false;
         if (has_depth) {
-            const float d_e1 = depth_tex.sample(nea, uv_s1).x;
-            const float rthresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_e1)));
-            const bool e1_closer = reversed_z ? (d_e1 > d_here + rthresh) : (d_e1 < d_here - rthresh);
-            const float2 mv2_c = mv_s2_c.xy * p.mv_gain;
-            if (e1_closer && dot(mv2_c, mv2_c) < mv0_len2 * 0.90f) {
-                reject_s2 = true;
+            const float d_e0 = depth_tex.sample(nea, uv_s0).x;
+            const float rthresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_e0)));
+            const bool e0_closer = reversed_z ? (d_e0 > d_here + rthresh) : (d_e0 < d_here - rthresh);
+            if (e0_closer && dot(mv1, mv1) < mv0_len2 * 0.90f) {
+                reject_s1 = true;
+                mv_s1 = mv_s0;
             }
         }
-        mv_s2 = reject_s2 ? mv_s0 : mv_s2_c;
+        if (reject_s1) {
+            mv_s2 = mv_s0;
+        } else {
+            const float2 uv_s1 = clamp(uv + alpha * mv1, float2(0.0f), float2(1.0f));
+            const float4 mv_s2_c = mv_field.sample(lin, uv_s1);
+            bool reject_s2 = false;
+            if (has_depth) {
+                const float d_e1 = depth_tex.sample(nea, uv_s1).x;
+                const float rthresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_e1)));
+                const bool e1_closer = reversed_z ? (d_e1 > d_here + rthresh) : (d_e1 < d_here - rthresh);
+                const float2 mv2_c = mv_s2_c.xy * p.mv_gain;
+                if (e1_closer && dot(mv2_c, mv2_c) < mv0_len2 * 0.90f) {
+                    reject_s2 = true;
+                }
+            }
+            mv_s2 = reject_s2 ? mv_s0 : mv_s2_c;
+        }
     }
     float2 mv = mv_s2.xy * p.mv_gain;
     float2 uv_src = uv + alpha * mv;

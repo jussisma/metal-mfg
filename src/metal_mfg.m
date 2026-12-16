@@ -37,7 +37,11 @@ typedef struct MfgParams {
     float out_t[9];
     uint32_t out_count;
     uint32_t _pad_burst;
+    float t_full;
 } MfgParams;
+
+_Static_assert(sizeof(MfgParams) == 112, "MfgParams size must match MSL layout");
+_Static_assert(offsetof(MfgParams, t_full) == 108, "MfgParams t_full offset must match MSL layout");
 
 typedef struct MfgCalibParams {
     uint32_t full_w;
@@ -344,6 +348,7 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .accel_damping = 0.45f,
         .inv_width = 1.0f / (float)ctx->config.width,
         .inv_height = 1.0f / (float)ctx->config.height,
+        .t_full = 0.0f,
     };
     return params;
 }
@@ -586,11 +591,13 @@ static void encode_interp_dispatch_ex(
     id<MTLTexture> color_curr,
     float t,
     float mv_gain,
+    float t_full,
     id<MTLTexture> out_color,
     id<MTLBuffer> cut_buf
 ) {
     MfgParams params = make_interp_params(ctx, inputs, t);
     params.mv_gain = mv_gain;
+    params.t_full = t_full;
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
     id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
 
@@ -620,7 +627,7 @@ static void encode_interp_dispatch(
     encode_interp_dispatch_ex(ctx, enc, inputs,
                               (__bridge id<MTLTexture>)inputs->color_prev,
                               (__bridge id<MTLTexture>)inputs->color_curr,
-                              t, 1.0f, out_color, cut_buf);
+                              t, 1.0f, 0.0f, out_color, cut_buf);
 }
 
 // v1.0: multi-output burst dispatch. One thread computes all out_count frames;
@@ -938,6 +945,14 @@ static void destroy_mtlfx(MetalMfgContext *ctx) {
 
 static bool ensure_mtlfx(MetalMfgContext *ctx, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> mv) {
     if (@available(macOS 26.0, *)) {
+        // MTLFXFrameInterpolatorDescriptor inputWidth/inputHeight describe the
+        // shared input motion+depth resolution, so mismatched depth/MV sizes
+        // (e.g. 720p depth with 1080p color+motion) are not a legal MTLFX
+        // configuration; fall back to the compute-warp backend cleanly.
+        if (!color || !depth || !mv) return false;
+        if (depth.width != mv.width || depth.height != mv.height) return false;
+        if (color.width != ctx->config.width || color.height != ctx->config.height) return false;
+        if (mv.width == 0 || mv.height == 0) return false;
         MTLPixelFormat cfmt = color.pixelFormat;
         MTLPixelFormat dfmt = depth.pixelFormat;
         MTLPixelFormat mfmt = mv.pixelFormat;
@@ -1183,9 +1198,9 @@ bool metal_mfg_encode_burst(
                             [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                         encode_compute_preamble(ctx, enc, inputs, cut_buf, cut_probe, false, false);
                         encode_interp_dispatch_ex(ctx, enc, inputs, color_prev, ctx->mtlfx_scratch,
-                                                  0.5f, 0.5f, c0, cut_buf);
+                                                  0.5f, 0.5f, 0.25f, c0, cut_buf);
                         encode_interp_dispatch_ex(ctx, enc, inputs, ctx->mtlfx_scratch, color_curr,
-                                                  0.5f, 0.5f, c2, cut_buf);
+                                                  0.5f, 0.5f, 0.75f, c2, cut_buf);
                         [enc endEncoding];
                         prepared_mv = true;
                     }

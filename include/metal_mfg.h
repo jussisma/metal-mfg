@@ -23,9 +23,9 @@ typedef enum MetalMfgMode {
 
 // Version of the public ABI/implementation shipped in this header.
 #define METAL_MFG_VERSION_MAJOR 1
-#define METAL_MFG_VERSION_MINOR 0
+#define METAL_MFG_VERSION_MINOR 1
 #define METAL_MFG_VERSION_PATCH 0
-#define METAL_MFG_VERSION_STRING "1.0.0"
+#define METAL_MFG_VERSION_STRING "1.1.0"
 #define METAL_MFG_MAX_MULTIPLIER 10
 
 // Default anti-ghosting strictness applied when ghosting_strictness <= 0.

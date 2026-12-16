@@ -782,3 +782,137 @@ Scene-cut guard false triggers across x2..x10 table bursts: 0
     Catmull-Rom path (`x4 39.25 vs 39.22 dB`, `x10 41.14 vs 41.06 dB`,
     extrapolation `38.92/38.73 dB`) while removing four texture fetches per
     pixel; the quality gates, not the implementation history, decide.
+
+---
+
+## 2026-12-16 — v1.1.0: Two-Sided Depth Bilateral Fill, Hybrid x4 Exact Depth Alignment & 720p-Depth TAA-Rim Gate
+
+Built on the v1.0.1 velocity-gated closest-depth MV dilation / 2-step refinement
+and v1.0.2 `+/-2.5 px` closest-depth rim guard:
+
+1. **Version bump:** public ABI version is `1.1.0` (`METAL_MFG_VERSION_MAJOR=1`,
+   `MINOR=1`, `PATCH=0`, string `"1.1.0"`); no public struct/function layout
+   changes.
+2. **Two-sided depth-aware bilateral hole fill:** the `color_prev` disocclusion
+   fill branch of `mfg_interpolate_pixel` now uses `depth_prev_tex` with
+   `has_depth = has_depth_prev`, `d_prev_center` sampled at `uv_prev_c`, and
+   `fill_bg = curr_is_fg_edge`. Both sides of a silhouette now reject
+   foreground-bleed taps.
+3. **Exact Hybrid MTLFX x4 depth alignment:** added trailing `float t_full` to
+   `MfgParams` (112-byte C/MSL layout with `_Static_assert`/`static_assert` and
+   offset check). Depth endpoints use full-interval coordinates:
+   legacy `uv + t*mv` / `uv - (1-t)*mv`; Hybrid x4 `c0` (`t_full=0.25`)
+   `uv + 0.25*mv_full` / `uv - 0.75*mv_full`; `c2` (`t_full=0.75`)
+   `uv + 0.75*mv_full` / `uv - 0.25*mv_full`. Refinement `d_here_ref` /
+   `uv_curr_est0` also use exact `t=1.0` depth coordinates. The refinement
+   depth taps are only sampled when the neighbourhood MV differs from the
+   center MV (identical results on constant-MV interiors, lower cost);
+   extrapolation uses the same unchanged-MV depth skip.
+4. **MTLFX input validation:** `ensure_mtlfx` rejects depth/motion dimension
+   mismatch (shared `inputWidth/Height`) and non-config-size color inputs,
+   so unsupported mixed-resolution depth/MV combinations fall back cleanly to
+   the compute-warp backend.
+5. **New 720p-depth + 1080p TAA-rim regression gate:** `tests/test_mfg_gpu.m`
+   adds a 1920x1080 bright textured 50 px/frame background orbit behind a
+   stationary dark central silhouette (reversed-Z z=2 m over z=20 m), with
+   1280x720 depth (`depth_prev` + `depth_curr`) and 1080p foreground color
+   extending 2 px outside the 720p depth mask (TAA / alpha-tested hair and AA
+   outlines). Measures zones `[x_fg-40..x_fg-4]` and
+   `[x_fg_end+4..x_fg_end+40]` over `y=[320..880)` for `INTERPOLATE x4`
+   (`t=0.25/0.50/0.75`) and Hybrid MTLFX x4 when available; asserts
+   `floating_rim_ghost_pixels == 0` and `zone_PSNR >= 45.0 dB` (plus naive
+   warp-candidate sensitivity). Existing Hybrid MTLFX x4 test now also asserts
+   `avg_PSNR >= 43.5 dB`.
+6. **Docs:** added
+   [ADR-008](ADR/ADR-008-halfres-depth-rim-guard-and-hybrid-alignment.md),
+   updated `README.md` to v1.1.0 with the fresh benchmark table and the new
+   720p-depth TAA-rim numbers.
+
+### Measurements (`make clean && make test && make bench`, STRICT — no `MFG_SHARED_GPU`, Apple M4 Max, 1080p, universal `x86_64 arm64`)
+
+```
+metal-mfg 1.1.0 | GPU: Apple M4 Max
+  x2 (1 gen frames @ 1080p): burst_gpu=0.319 ms (0.319 ms/gen-frame) | avg_PSNR=37.09 dB, min_PSNR=37.09 dB | avg_SSIM=0.9976, min_SSIM=0.9976
+  x3 (2 gen frames @ 1080p): burst_gpu=0.412 ms (0.206 ms/gen-frame) | avg_PSNR=38.43 dB, min_PSNR=37.16 dB | avg_SSIM=0.9978, min_SSIM=0.9970
+  x4 (3 gen frames @ 1080p): burst_gpu=0.512 ms (0.171 ms/gen-frame) | avg_PSNR=39.25 dB, min_PSNR=37.09 dB | avg_SSIM=0.9974, min_SSIM=0.9966
+  x6 (5 gen frames @ 1080p): burst_gpu=0.701 ms (0.140 ms/gen-frame) | avg_PSNR=39.97 dB, min_PSNR=37.09 dB | avg_SSIM=0.9979, min_SSIM=0.9970
+  optical-flow fallback x2 (mv=NULL, depth=NULL @ 1080p): burst_gpu=0.740 ms | avg_PSNR=40.04 dB (repeat=26.72 dB), min_PSNR=40.04 dB | avg_SSIM=0.9970
+  optical-flow fallback x4 (mv=NULL, depth=NULL @ 1080p): burst_gpu=0.996 ms | avg_PSNR=42.12 dB (repeat=29.85 dB), min_PSNR=40.04 dB | avg_SSIM=0.9971
+  hybrid MTLFX x2 (1 gen frames @ 1080p): burst_gpu=4.306 ms | avg_PSNR=48.70 dB, min_PSNR=48.70 dB | avg_SSIM=0.9995 | active_backend=HYBRID_MTLFX
+  hybrid MTLFX x4 (3 gen frames @ 1080p): burst_gpu=2.731 ms | avg_PSNR=43.55 dB, min_PSNR=39.54 dB | avg_SSIM=0.9979 | active_backend=HYBRID_MTLFX
+    hybrid x4 per-frame: t=0.25 PSNR=39.54 SSIM=0.9962 | t=0.50 PSNR=48.70 SSIM=0.9995 | t=0.75 PSNR=42.40 SSIM=0.9980
+    hybrid x4 hierarchical t=0.25/0.75 vs full-displacement (same shader): avg_PSNR 40.34 -> 40.97 dB (+0.63), avg_SSIM 0.9973 -> 0.9971 (-0.0002)
+    hybrid x4 hierarchical t=0.25/0.75 vs v0.5 full-displacement: avg_PSNR 38.60 -> 40.97 dB | min_PSNR 38.30 -> 39.54 dB | avg_SSIM 0.9964 -> 0.9971
+  mv auto-calib: uncalibrated x4 avg_PSNR=15.48 dB -> locked sx=-0.00052083336 sy=0.00092592591 (probe 0.074 ms, err best=0.00259 vs next=0.06016) -> calibrated x4 avg_PSNR=39.25 dB, min=37.09 dB
+  mv auto-calib (auto_calibrate_mv=1, first encode): x4 avg_PSNR=39.25 dB, locked sx=-0.00052083336 sy=0.00092592591, probes=1
+  static-frame auto-calib guard: static frame left mv_calibrated=false (no bogus scale), retry locked sx=-0.00052083336 sy=0.00092592591 (probes=2)
+  anti-ghosting (60 px/frame, disocclusion mask=24263 px): ghost_pixels=0 (naive 50/50=21263) | vacated-region PSNR(t>=0.5)=108.13 dB (MSE 0.0000000, 0/20837 px differ; naive 10.07 dB, MSE 6399.7; t<0.5 hard=13.22 dB) | full avg_PSNR=31.43 dB
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.25: exposed_mask=4144 px | ghost_pixels=0 (naive=4144) | masked_PSNR=61.03 dB | full_PSNR=56.55 dB, SSIM=0.9995
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.75: exposed_mask=13018 px | ghost_pixels=0 (naive=13018) | masked_PSNR=61.11 dB | full_PSNR=56.55 dB, SSIM=0.9995
+  INTERPOLATE x4 (720p depth, 1080p TAA rim, 50 px/frame) t=0.25: zone_px=41440 | floating_rim_ghost_pixels=0 (naive_rim_candidates=24080) | zone_PSNR=60.10 dB
+  INTERPOLATE x4 (720p depth, 1080p TAA rim, 50 px/frame) t=0.50: zone_px=41440 | floating_rim_ghost_pixels=0 (naive_rim_candidates=24080) | zone_PSNR=108.13 dB
+  INTERPOLATE x4 (720p depth, 1080p TAA rim, 50 px/frame) t=0.75: zone_px=41440 | floating_rim_ghost_pixels=0 (naive_rim_candidates=24080) | zone_PSNR=60.01 dB
+  Hybrid MTLFX x4 (720p depth, 1080p TAA rim, 50 px/frame): unavailable on this device/format — skipped gracefully
+  presenter headless: 6 frames ordered (5 interp + real), monotonic_violations=0, submit_cpu=0.023 ms, burst_gpu=0.148 ms
+  presenter stale skip: stale_drops=4, frames_presented=13, monotonic_violations=0
+  presenter x1 pass-through: 1 real frame, monotonic_violations=0
+  presenter x10 zero-holdback extrap: 1 real (t=0) + 9 extrap frames, monotonic_violations=0, burst_gpu=0.135 ms
+  x8 (7 gen frames @ 1080p): burst_gpu=0.883 ms (0.126 ms/gen-frame) | avg_PSNR=40.81 dB, min_PSNR=36.47 dB
+  x10 (9 gen frames @ 1080p): burst_gpu=1.072 ms (0.119 ms/gen-frame) | avg_PSNR=41.14 dB, min_PSNR=36.25 dB
+  zero-holdback extrap x4 (3 future frames @ 1080p): burst_gpu=0.490 ms (0.163 ms/frame) | interior_PSNR=38.92 dB (min 35.68 dB) | SSIM=0.9962 | holdback=0.0 ms
+  zero-holdback extrap x10 (9 future frames @ 1080p): burst_gpu=0.965 ms (0.107 ms/frame) | interior_PSNR=38.73 dB (min 34.44 dB) | SSIM=0.9962 | holdback=0.0 ms
+  accelerating-pan x10 extrap: 1st-order avg_PSNR=24.56 dB (SSIM=0.8137) -> 2nd-order avg_PSNR=25.69 dB (min 18.23 dB, SSIM=0.8566; supplied mv_prev=25.69 dB) | delta=+1.13 dB
+  wide-hole x10 extrap (60 px/frame, vacated strip mask=41904 px): foreground_stretch_leaks=0 (raw boundary=1636) | max_luma=116.9 | strip_PSNR=23.94 dB
+  scene-cut guard x4 INTERPOLATE: scene_cuts_detected=1 | all 3 frames match color_curr (min_PSNR=99.00 dB)
+  scene-cut guard x10 EXTRAPOLATE: scene_cuts_detected=1 | all 9 frames match color_curr (min_PSNR=99.00 dB)
+  scene-cut guard disabled (x4 INTERPOLATE): scene_cuts_detected=0 | smeared frame PSNR=12.64 dB
+  scene-cut guard false-positive check (60 px/frame pan, x4 INTERPOLATE): scene_cuts_detected=0
+  scene-cut guard false-positive check (60 px/frame pan, x10 EXTRAPOLATE): scene_cuts_detected=0
+ALL metal-mfg GPU TESTS PASSED!
+```
+
+```
+metal-mfg 1.1.0 benchmark | GPU: Apple M4 Max | 1920x1080 | best of 5 bursts
+Mode          Mult  Frames   Burst GPU ms     ms/frame  PSNR avg dB  PSNR min dB       SSIM     Holdback ms
+------------------------------------------------------------------------------------------------------
+INTERPOLATE      2x       1          0.317        0.317        37.09        37.09     0.9976           16.67
+INTERPOLATE      3x       2          0.411        0.206        38.43        37.16     0.9978           22.22
+INTERPOLATE      4x       3          0.511        0.170        39.25        37.09     0.9974           25.00
+INTERPOLATE      6x       5          0.699        0.140        39.97        37.09     0.9979           27.78
+INTERPOLATE      8x       7          0.881        0.126        40.81        36.47     0.9973           29.17
+INTERPOLATE     10x       9          1.063        0.118        41.14        36.25     0.9972           30.00
+EXTRAPOLATE      2x       1          0.329        0.329        38.81        38.81     0.9967            0.00
+EXTRAPOLATE      3x       2          0.416        0.208        38.94        36.52     0.9968            0.00
+EXTRAPOLATE      4x       3          0.497        0.166        38.92        35.68     0.9962            0.00
+EXTRAPOLATE      6x       5          0.659        0.132        39.54        35.12     0.9969            0.00
+EXTRAPOLATE      8x       7          0.818        0.117        38.88        34.58     0.9960            0.00
+EXTRAPOLATE     10x       9          0.975        0.108        38.73        34.44     0.9962            0.00
+Holdback is theoretical real-frame latency at 30 FPS real input (interpolate) or 0.0 ms (zero-holdback extrapolate).
+
+Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu=0.405 ms | all 9 frames match color_curr min_PSNR=99.00 dB
+Scene-cut guard false triggers across x2..x10 table bursts: 0
+```
+
+### Lessons
+22. **Both sides of a disocclusion hole need the same depth policy.** The
+    previous frame's fill path had `has_depth=false` even when `depth_prev`
+    was supplied; passing `depth_prev_tex` plus `curr_is_fg_edge` makes the
+    bilateral weights reject foreground taps symmetrically.
+23. **Depth textures live at endpoints, not at the synthesis timestamp.**
+    Hierarchical `x4` half-step colors are at local `t=0.5` (`mv_gain=0.5`),
+    but `depth_curr` is at `t=1.0` and `depth_prev` at `t=0.0`; mapping depth
+    through `mv_full = mv_local / mv_gain` and global `t_full` fixes the
+    `0.5*mv_full` misalignment for both `c0` and `c2` (`hybrid x4` avg
+    `43.52 -> 43.55 dB`, `t=0.25` `39.46 -> 39.54 dB`).
+24. **Guard only the depth fetches that can change the result.** Both the
+    interpolation 2-step refinement and extrapolation refinement checks are
+    provably no-ops when the sampled neighbourhood MV equals the center MV;
+    deferring those depth taps preserves every quality number while keeping
+    strict `x6` at `0.701 ms` (`< 0.80 ms` guard).
+25. **Test the real dynamic-res edge case, not just matched 1080p depth.**
+    The 720p-depth + 1080p TAA-rim 50 px/frame gate gives zero floating rim
+    ghost pixels at all three `x4` frames (`zone_PSNR 60.10 / 108.13 /
+    60.01 dB`) and would fail a single-tap depth leak (`24,080` naive rim
+    candidates). Mixed motion/depth resolutions are not a legal MTLFX
+    descriptor; the library now falls back gracefully instead of sampling
+    mismatched depth.
