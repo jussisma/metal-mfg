@@ -524,6 +524,9 @@ static void encode_optical_flow_into(
     [enc setTexture:ctx->flow_half atIndex:0];
     [enc setTexture:ctx->luma_curr_half atIndex:1];
     [enc setTexture:ctx->flow_full atIndex:2];
+    // Read-only aliases for direct texel fetches in the 3x3 nearest loop.
+    [enc setTexture:ctx->flow_half atIndex:3];
+    [enc setTexture:ctx->luma_curr_half atIndex:4];
     [enc setBytes:&fp length:sizeof(fp) atIndex:0];
     [enc dispatchThreads:MTLSizeMake(ctx->config.width, ctx->config.height, 1) threadsPerThreadgroup:tg16];
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];

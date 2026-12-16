@@ -600,6 +600,81 @@ static void render_car13_scene(
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1.4 Test 14: moving soft traffic shadow crossing a flat continuous-depth
+// road (static velocity buffer mv = 0) at 40 px/frame. Because the shadow has
+// no MV of its own, the synthesis must not snap between prev/curr at t = 0.5.
+// ---------------------------------------------------------------------------
+#define SHADOW14_X0 700.0f
+#define SHADOW14_DX 40.0f
+#define SHADOW14_WIDTH 320.0f
+#define SHADOW14_FEATHER 40.0f
+#define SHADOW14_Y0 400.0f
+#define SHADOW14_Y1 760.0f
+
+static void render_shadow14_scene(
+    uint8_t *rgba,
+    float *depth,
+    float *mv_rg,
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    const float cx = SHADOW14_X0 + t * SHADOW14_DX;
+    for (uint32_t y = 0; y < h; ++y) {
+        const float fy = (float)y;
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t idx = ((size_t)y * w + x) * 4;
+            const float fx = (float)x;
+            const float base = 0.162f +
+                               0.006f * sinf(fx * 0.021f) * cosf(fy * 0.017f) +
+                               0.004f * sinf((fx + fy) * 0.011f);
+            float r = base * 0.96f;
+            float g = base * 0.99f;
+            float b = base * 1.04f;
+            const float mx = car13_smoothstep(0.0f, SHADOW14_FEATHER, fx - cx) *
+                             (1.0f - car13_smoothstep(SHADOW14_WIDTH - SHADOW14_FEATHER,
+                                                      SHADOW14_WIDTH, fx - cx));
+            const float my = car13_smoothstep(0.0f, SHADOW14_FEATHER, fy - SHADOW14_Y0) *
+                             (1.0f - car13_smoothstep(SHADOW14_Y1 - SHADOW14_FEATHER,
+                                                      SHADOW14_Y1, fy));
+            const float shade = 1.0f - 0.50f * mx * my;
+            r *= shade;
+            g *= shade;
+            b *= shade;
+            rgba[idx + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx + 3] = 255;
+            if (depth) depth[(size_t)y * w + x] = 0.20f; // flat continuous road
+            if (mv_rg) {
+                mv_rg[((size_t)y * w + x) * 2 + 0] = 0.0f; // road MV only
+                mv_rg[((size_t)y * w + x) * 2 + 1] = 0.0f;
+            }
+        }
+    }
+}
+
+static double mean_luma_rect(
+    const uint8_t *img,
+    uint32_t w,
+    uint32_t x0,
+    uint32_t x1,
+    uint32_t y0,
+    uint32_t y1
+) {
+    double sum = 0.0;
+    size_t count = 0;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint8_t *p = img + ((size_t)y * w + x) * 4;
+            sum += 0.299 * (double)p[0] + 0.587 * (double)p[1] + 0.114 * (double)p[2];
+            count++;
+        }
+    }
+    return (count > 0) ? (sum / (double)count) : 0.0;
+}
+
 static double compute_psnr_mask(
     const uint8_t *a,
     const uint8_t *b,
@@ -2939,6 +3014,115 @@ int main(void) {
             printf("  v1.2 dynamic-shadow x4 summary: min_shadow_PSNR=%.2f dB | min_outside_PSNR=%.2f dB | max_outside_meanDelta=%.2f\n",
                    shadow_min_psnr, out_min_psnr, out_max_mean_diff);
             metal_mfg_destroy(shctx);
+        }
+
+        // ---- v1.4 Test 14: moving traffic shadow on continuous frozen-MV road ----
+        {
+            render_shadow14_scene(prev_cpu, NULL, NULL, W, H, 0.0f);
+            render_shadow14_scene(curr_cpu, depth_cpu, mv_cpu, W, H, 1.0f);
+            id<MTLTexture> ms_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> ms_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> ms_tex_depth = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> ms_tex_mv = [device newTextureWithDescriptor:mv_desc];
+            [ms_tex_prev replaceRegion:region mipmapLevel:0 withBytes:prev_cpu bytesPerRow:W * 4];
+            [ms_tex_curr replaceRegion:region mipmapLevel:0 withBytes:curr_cpu bytesPerRow:W * 4];
+            [ms_tex_depth replaceRegion:region mipmapLevel:0 withBytes:depth_cpu bytesPerRow:W * sizeof(float)];
+            [ms_tex_mv replaceRegion:region mipmapLevel:0 withBytes:mv_cpu bytesPerRow:W * 2 * sizeof(float)];
+            MetalMfgFrameInputs ms_inputs = {
+                .color_prev = (__bridge void *)ms_tex_prev,
+                .color_curr = (__bridge void *)ms_tex_curr,
+                .depth_curr = (__bridge void *)ms_tex_depth,
+                .motion_vectors = (__bridge void *)ms_tex_mv,
+            };
+            MetalMfgConfig mscfg = {
+                .width = W,
+                .height = H,
+                .multiplier = 4,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+                .mode = METAL_MFG_MODE_INTERPOLATE,
+            };
+            MetalMfgContext *msctx = metal_mfg_create((__bridge void *)device, &mscfg);
+            if (!msctx) {
+                fprintf(stderr, "FAIL: moving-shadow test context create failed\n");
+                return 104;
+            }
+            id<MTLTexture> msouts[3];
+            void *msout_ptrs[3];
+            for (uint32_t i = 0; i < 3; ++i) {
+                msouts[i] = [device newTextureWithDescriptor:rgba_desc];
+                msout_ptrs[i] = (__bridge void *)msouts[i];
+            }
+            id<MTLCommandBuffer> mscb = [queue commandBuffer];
+            if (!metal_mfg_encode_burst(msctx, (__bridge void *)mscb, &ms_inputs, msout_ptrs, 3)) {
+                fprintf(stderr, "FAIL: moving-shadow test burst encode failed\n");
+                return 105;
+            }
+            [mscb commit];
+            [mscb waitUntilCompleted];
+
+            const uint32_t probe_x0 = 738u, probe_x1 = 743u;
+            const uint32_t probe_y0 = 520u, probe_y1 = 600u;
+            const double prev_l = mean_luma_rect(prev_cpu, W, probe_x0, probe_x1, probe_y0, probe_y1);
+            const double curr_l = mean_luma_rect(curr_cpu, W, probe_x0, probe_x1, probe_y0, probe_y1);
+            const double span = curr_l - prev_l; // shadow leaves -> luma rises with t
+            if (span < 4.0) {
+                fprintf(stderr, "FAIL: moving-shadow probe contrast too small (%.2f)\n", span);
+                return 106;
+            }
+            double smooth_psnr_sum = 0.0, hard_psnr_sum = 0.0;
+            double w_est[3] = {0.0, 0.0, 0.0};
+            double out_l[3] = {0.0, 0.0, 0.0};
+            for (uint32_t i = 0; i < 3; ++i) {
+                const float t = (float)(i + 1) / 4.0f;
+                render_shadow14_scene(gt_cpu, NULL, NULL, W, H, t);
+                [msouts[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                double smooth_psnr = 0.0, smooth_mdiff = 0.0;
+                compute_psnr_rect(out_cpu, gt_cpu, W, 680u, 1080u, 400u, 740u,
+                                  &smooth_psnr, &smooth_mdiff);
+                const uint8_t *hard_px = (t < 0.5f) ? prev_cpu : curr_cpu;
+                double hard_psnr = 0.0, hard_mdiff = 0.0;
+                compute_psnr_rect(hard_px, gt_cpu, W, 680u, 1080u, 400u, 740u,
+                                  &hard_psnr, &hard_mdiff);
+                smooth_psnr_sum += smooth_psnr;
+                hard_psnr_sum += hard_psnr;
+                out_l[i] = mean_luma_rect(out_cpu, W, probe_x0, probe_x1, probe_y0, probe_y1);
+                w_est[i] = (out_l[i] - prev_l) / span;
+                printf("  v1.4 moving-shadow x4 t=%.2f: smooth_PSNR=%.2f dB vs hard_snap=%.2f dB | probe_luma=%.2f (prev=%.2f curr=%.2f) blend_curr=%.3f\n",
+                       t, smooth_psnr, hard_psnr, out_l[i], prev_l, curr_l, w_est[i]);
+                if (smooth_psnr < hard_psnr + 0.5) {
+                    fprintf(stderr, "FAIL: moving-shadow smooth PSNR %.2f dB not better than hard snap %.2f dB at t=%.2f\n",
+                            smooth_psnr, hard_psnr, t);
+                    return 107;
+                }
+                if (smooth_psnr < 35.0) {
+                    fprintf(stderr, "FAIL: moving-shadow PSNR %.2f dB < 35.0 dB at t=%.2f\n",
+                            smooth_psnr, t);
+                    return 108;
+                }
+            }
+            // Smooth monotonic brightness evolution (no t=0.25 -> t=0.50 binary snap):
+            // a hard binary snap gives weights {0, 1, 1} (100% jump then flat).
+            if (!(out_l[0] < out_l[1] && out_l[1] < out_l[2])) {
+                fprintf(stderr, "FAIL: moving-shadow brightness not monotonic (%.2f, %.2f, %.2f)\n",
+                        out_l[0], out_l[1], out_l[2]);
+                return 109;
+            }
+            if (!(w_est[0] > 0.03 && w_est[0] < 0.40 &&
+                  w_est[1] > 0.35 && w_est[1] < 0.95 &&
+                  w_est[2] > w_est[1] + 0.03 && w_est[2] < 0.98 &&
+                  fabs(w_est[1] - w_est[0]) < 0.85)) {
+                fprintf(stderr, "FAIL: moving-shadow blend weights snap (w=%.3f, %.3f, %.3f)\n",
+                        w_est[0], w_est[1], w_est[2]);
+                return 110;
+            }
+            printf("  v1.4 moving-shadow x4 summary: avg smooth_PSNR=%.2f dB vs hard_snap=%.2f dB (gain=%.2f dB) | blend_curr=%.3f -> %.3f -> %.3f monotonic=%s\n",
+                   smooth_psnr_sum / 3.0, hard_psnr_sum / 3.0,
+                   (smooth_psnr_sum - hard_psnr_sum) / 3.0,
+                   w_est[0], w_est[1], w_est[2], "yes");
+            metal_mfg_destroy(msctx);
         }
 
         free(prev_cpu);

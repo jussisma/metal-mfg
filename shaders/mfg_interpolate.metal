@@ -235,8 +235,8 @@ kernel void mfg_flow_luma_coarse(
     luma_curr_coarse.write(float4(rc, mfg_luma(rc)), gid);
 }
 
-static inline float3 mfg_read_rgb_clamped(
-    texture2d<float, access::read> tex,
+static inline half3 mfg_read_rgb_clamped_half(
+    texture2d<half, access::read> tex,
     int2 pos,
     int2 maxp
 ) {
@@ -246,9 +246,10 @@ static inline float3 mfg_read_rgb_clamped(
 // Pass F3: coarse block matching on the 1/4-res RGB pyramid. Evaluated on a
 // 1/8-resolution grid (one thread per 2x2 quarter-res block) with quarter-res
 // displacement precision, which avoids periodic aliasing while staying fast.
+// v1.4: half-precision RGB reads + SAD (2x ALU throughput on Apple Silicon).
 kernel void mfg_flow_match_coarse(
-    texture2d<float, access::read> luma_prev [[texture(0)]],
-    texture2d<float, access::read> luma_curr [[texture(1)]],
+    texture2d<half, access::read> luma_prev [[texture(0)]],
+    texture2d<half, access::read> luma_curr [[texture(1)]],
     texture2d<float, access::write> flow_coarse [[texture(2)]],
     constant MfgFlowParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
@@ -258,13 +259,13 @@ kernel void mfg_flow_match_coarse(
     int2 cp = int2(gid) * 2;
     // 2x2 patch on the 1/4-res grid (8x8 full-res footprint). Matching on all
     // three color channels avoids photometric cancellation aliases.
-    float3 c00 = mfg_read_rgb_clamped(luma_curr, cp, maxp);
-    float3 c10 = mfg_read_rgb_clamped(luma_curr, cp + int2(1, 0), maxp);
-    float3 c01 = mfg_read_rgb_clamped(luma_curr, cp + int2(0, 1), maxp);
-    float3 c11 = mfg_read_rgb_clamped(luma_curr, cp + int2(1, 1), maxp);
+    const half3 c00 = mfg_read_rgb_clamped_half(luma_curr, cp, maxp);
+    const half3 c10 = mfg_read_rgb_clamped_half(luma_curr, cp + int2(1, 0), maxp);
+    const half3 c01 = mfg_read_rgb_clamped_half(luma_curr, cp + int2(0, 1), maxp);
+    const half3 c11 = mfg_read_rgb_clamped_half(luma_curr, cp + int2(1, 1), maxp);
 
     const int R = 12;
-    float best_sad = 1e30f;
+    half best_sad = half(65504.0f);
     int2 best = int2(0);
     // Hierarchical search: stride-2 sweep over +/-48px, then +/-1 quarter-res
     // refinement. ~3.5x fewer candidates than exhaustive with identical accuracy
@@ -272,18 +273,18 @@ kernel void mfg_flow_match_coarse(
     for (int dy = -R; dy <= R; dy += 2) {
         for (int dx = -R; dx <= R; dx += 2) {
             int2 base = cp + int2(dx, dy);
-            float3 p00 = mfg_read_rgb_clamped(luma_prev, base, maxp);
-            float3 p10 = mfg_read_rgb_clamped(luma_prev, base + int2(1, 0), maxp);
-            float3 p01 = mfg_read_rgb_clamped(luma_prev, base + int2(0, 1), maxp);
-            float3 p11 = mfg_read_rgb_clamped(luma_prev, base + int2(1, 1), maxp);
-            float3 d00 = abs(c00 - p00);
-            float3 d10 = abs(c10 - p10);
-            float3 d01 = abs(c01 - p01);
-            float3 d11 = abs(c11 - p11);
-            float sad = (d00.x + d00.y + d00.z) + (d10.x + d10.y + d10.z) +
-                        (d01.x + d01.y + d01.z) + (d11.x + d11.y + d11.z);
+            const half3 p00 = mfg_read_rgb_clamped_half(luma_prev, base, maxp);
+            const half3 p10 = mfg_read_rgb_clamped_half(luma_prev, base + int2(1, 0), maxp);
+            const half3 p01 = mfg_read_rgb_clamped_half(luma_prev, base + int2(0, 1), maxp);
+            const half3 p11 = mfg_read_rgb_clamped_half(luma_prev, base + int2(1, 1), maxp);
+            const half3 d00 = abs(c00 - p00);
+            const half3 d10 = abs(c10 - p10);
+            const half3 d01 = abs(c01 - p01);
+            const half3 d11 = abs(c11 - p11);
+            half sad = (d00.x + d00.y + d00.z) + (d10.x + d10.y + d10.z) +
+                       (d01.x + d01.y + d01.z) + (d11.x + d11.y + d11.z);
             // Small displacement penalty regularizes flat/ambiguous regions.
-            sad += 0.0015f * float(abs(dx) + abs(dy));
+            sad += half(0.0015f) * half(float(abs(dx) + abs(dy)));
             if (sad < best_sad) {
                 best_sad = sad;
                 best = int2(dx, dy);
@@ -297,17 +298,17 @@ kernel void mfg_flow_match_coarse(
             int2 cand = coarse_best + int2(ox, oy);
             if (abs(cand.x) > R || abs(cand.y) > R) continue;
             int2 base = cp + cand;
-            float3 p00 = mfg_read_rgb_clamped(luma_prev, base, maxp);
-            float3 p10 = mfg_read_rgb_clamped(luma_prev, base + int2(1, 0), maxp);
-            float3 p01 = mfg_read_rgb_clamped(luma_prev, base + int2(0, 1), maxp);
-            float3 p11 = mfg_read_rgb_clamped(luma_prev, base + int2(1, 1), maxp);
-            float3 d00 = abs(c00 - p00);
-            float3 d10 = abs(c10 - p10);
-            float3 d01 = abs(c01 - p01);
-            float3 d11 = abs(c11 - p11);
-            float sad = (d00.x + d00.y + d00.z) + (d10.x + d10.y + d10.z) +
-                        (d01.x + d01.y + d01.z) + (d11.x + d11.y + d11.z);
-            sad += 0.0015f * float(abs(cand.x) + abs(cand.y));
+            const half3 p00 = mfg_read_rgb_clamped_half(luma_prev, base, maxp);
+            const half3 p10 = mfg_read_rgb_clamped_half(luma_prev, base + int2(1, 0), maxp);
+            const half3 p01 = mfg_read_rgb_clamped_half(luma_prev, base + int2(0, 1), maxp);
+            const half3 p11 = mfg_read_rgb_clamped_half(luma_prev, base + int2(1, 1), maxp);
+            const half3 d00 = abs(c00 - p00);
+            const half3 d10 = abs(c10 - p10);
+            const half3 d01 = abs(c01 - p01);
+            const half3 d11 = abs(c11 - p11);
+            half sad = (d00.x + d00.y + d00.z) + (d10.x + d10.y + d10.z) +
+                       (d01.x + d01.y + d01.z) + (d11.x + d11.y + d11.z);
+            sad += half(0.0015f) * half(float(abs(cand.x) + abs(cand.y)));
             if (sad < best_sad) {
                 best_sad = sad;
                 best = cand;
@@ -322,8 +323,8 @@ kernel void mfg_flow_match_coarse(
 
 // Pass F4: half-res refinement around the bilinearly upsampled coarse field.
 kernel void mfg_flow_match_fine(
-    texture2d<float, access::sample> luma_prev [[texture(0)]],
-    texture2d<float, access::sample> luma_curr [[texture(1)]],
+    texture2d<half, access::sample> luma_prev [[texture(0)]],
+    texture2d<half, access::sample> luma_curr [[texture(1)]],
     texture2d<float, access::sample> flow_coarse [[texture(2)]],
     texture2d<float, access::write> flow_half [[texture(3)]],
     constant MfgFlowParams &p [[buffer(0)]],
@@ -340,23 +341,23 @@ kernel void mfg_flow_match_fine(
         float2(-0.5f, -0.5f), float2(0.5f, -0.5f),
         float2(-0.5f, 0.5f), float2(0.5f, 0.5f)
     };
-    float cur[4];
+    half cur[4];
     for (int i = 0; i < 4; ++i) {
         cur[i] = luma_curr.sample(lin, clamp(uv + patch_off[i] * inv_half, float2(0.0f), float2(1.0f))).a;
     }
 
     const int R = 1;
-    float best_sad = 1e30f;
+    half best_sad = half(65504.0f);
     float2 best_uv = base_uv;
     for (int dy = -R; dy <= R; ++dy) {
         for (int dx = -R; dx <= R; ++dx) {
             float2 disp_uv = (base_px + float2(float(dx), float(dy))) * inv_half;
-            float sad = 0.0f;
+            half sad = half(0.0f);
             for (int i = 0; i < 4; ++i) {
                 float2 puv = clamp(uv + disp_uv + patch_off[i] * inv_half, float2(0.0f), float2(1.0f));
                 sad += abs(cur[i] - luma_prev.sample(lin, puv).a);
             }
-            sad += 0.0003f * float(abs(dx) + abs(dy));
+            sad += half(0.0003f) * half(float(abs(dx) + abs(dy)));
             if (sad < best_sad) {
                 best_sad = sad;
                 best_uv = disp_uv;
@@ -370,43 +371,43 @@ kernel void mfg_flow_match_fine(
 // curr luma so flow edges snap to object silhouettes instead of blurring.
 kernel void mfg_flow_upsample_full(
     texture2d<float, access::sample> flow_half [[texture(0)]],
-    texture2d<float, access::sample> guide_luma [[texture(1)]],
+    texture2d<half, access::sample> guide_luma [[texture(1)]],
     texture2d<float, access::write> flow_full [[texture(2)]],
+    texture2d<float, access::read> flow_half_r [[texture(3)]],
+    texture2d<half, access::read> guide_luma_r [[texture(4)]],
     constant MfgFlowParams &p [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.full_w || gid.y >= p.full_h) return;
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
-    constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
     float2 uv = (float2(gid) + 0.5f) * float2(1.0f / float(p.full_w), 1.0f / float(p.full_h));
     float2 half_dims = float2(float(p.half_w), float(p.half_h));
     float2 hp = uv * half_dims - 0.5f; // half-res pixel-center coordinate
     int2 base = int2(floor(hp + 0.5f));
     int2 maxp = int2(int(p.half_w) - 1, int(p.half_h) - 1);
-    float center_l = guide_luma.sample(lin, uv).a;
+    half center_l = guide_luma.sample(lin, uv).a;
 
     float2 acc = float2(0.0f);
-    float wsum = 0.0f;
+    half wsum = half(0.0f);
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             int2 q = base + int2(dx, dy);
             int2 qc = clamp(q, int2(0), maxp);
-            float2 quv = (float2(qc) + 0.5f) / half_dims;
-            float2 mv = flow_half.sample(nea, quv).xy;
-            float l = guide_luma.sample(nea, quv).a;
+            float2 mv = flow_half_r.read(uint2(qc)).xy;
+            half l = guide_luma_r.read(uint2(qc)).a;
             float2 d = float2(q) - hp;
-            float ws = exp(-dot(d, d) * 0.5f);
-            float wl = exp(-abs(l - center_l) * 14.0f);
-            float w = ws * wl;
-            acc += mv * w;
+            half ws = exp(-half(dot(d, d)) * half(0.5f));
+            half wl = exp(-abs(l - center_l) * half(14.0f));
+            half w = ws * wl;
+            acc += float2(mv) * float(w);
             wsum += w;
         }
     }
-    if (wsum < 1e-4f) {
+    if (wsum < half(1e-4f)) {
         acc = flow_half.sample(lin, uv).xy;
-        wsum = 1.0f;
+        wsum = half(1.0f);
     }
-    flow_full.write(float4(acc / wsum, 0.0f, 1.0f), gid);
+    flow_full.write(float4(acc / float(wsum), 0.0f, 1.0f), gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +588,7 @@ kernel void mfg_prepare_mv(
     uint2 lid [[thread_position_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup float2 tg_mv[20][20];
+    threadgroup half2 tg_mv[20][20];
     threadgroup float tg_d[20][20];
 
     const int2 out_max = int2(int(p.width) - 1, int(p.height) - 1);
@@ -607,7 +608,7 @@ kernel void mfg_prepare_mv(
         // 144 threads load the 2-pixel apron: 2 top rows, 2 bottom rows and
         // 16x4 side columns = 144 border cells (400 cells total, 1.56/thread).
         const int2 ci = clamp(int2(tgid) * 16 + int2(lid), int2(0), out_max);
-        tg_mv[lid.y + 2u][lid.x + 2u] = mv_tex.read(uint2(ci)).xy;
+        tg_mv[lid.y + 2u][lid.x + 2u] = half2(mv_tex.read(uint2(ci)).xy);
         if (has_depth) tg_d[lid.y + 2u][lid.x + 2u] = depth_tex.read(uint2(ci)).x;
         if (ti < 144u) {
             uint tx, ty;
@@ -616,7 +617,7 @@ kernel void mfg_prepare_mv(
             else { uint e = ti - 80u; uint row = e & 15u; uint col = e >> 4u;
                    tx = (col < 2u) ? col : (18u + (col - 2u)); ty = 2u + row; }
             const int2 ce = clamp(base + int2(int(tx), int(ty)), int2(0), out_max);
-            tg_mv[ty][tx] = mv_tex.read(uint2(ce)).xy;
+            tg_mv[ty][tx] = half2(mv_tex.read(uint2(ce)).xy);
             if (has_depth) tg_d[ty][tx] = depth_tex.read(uint2(ce)).x;
         }
     } else {
@@ -632,7 +633,7 @@ kernel void mfg_prepare_mv(
             } else {
                 mc = clamp(int2(floor(uv * mv_fsize)), int2(0), mv_size - int2(1));
             }
-            tg_mv[ty][tx] = mv_tex.read(uint2(mc)).xy;
+            tg_mv[ty][tx] = half2(mv_tex.read(uint2(mc)).xy);
             if (has_depth) {
                 int2 dc;
                 if (d_native) {
@@ -650,7 +651,7 @@ kernel void mfg_prepare_mv(
     if (in_bounds) {
         const uint cx = lid.x + 2u;
         const uint cy = lid.y + 2u;
-        float2 center_mv = tg_mv[cy][cx];
+        float2 center_mv = float2(tg_mv[cy][cx]);
         float2 best_mv = center_mv;
         float depth_edge = 0.0f;
         float max_div2 = 0.0f;
@@ -685,7 +686,7 @@ kernel void mfg_prepare_mv(
 
                 bool closer = (p.reversed_z != 0u) ? (d > best_d) : (d < best_d);
                 if (closer && diff > 0.002f) {
-                    float2 nmv = tg_mv[ty][tx];
+                    float2 nmv = float2(tg_mv[ty][tx]);
                     // Velocity-gated closest-depth dilation: dilate a moving foreground
                     // occluder's MV outward onto slower/static background, but NEVER
                     // overwrite fast-orbiting background pixels around a stationary
@@ -712,7 +713,7 @@ kernel void mfg_prepare_mv(
             {
                 const int dx = dtaps[di].x;
                 const int dy = dtaps[di].y;
-                float2 nmv = tg_mv[int(cy) + dy][int(cx) + dx];
+                float2 nmv = float2(tg_mv[int(cy) + dy][int(cx) + dx]);
                 float2 dpx = (best_mv - nmv) * scale_px;
                 max_div2 = max(max_div2, dot(dpx, dpx));
             }
@@ -1021,13 +1022,17 @@ static inline bool mfg_interpolate_pixel_fast(
     if (mv_s0.z != 0.0f || mv_s0.w * p.mv_gain > div_thresh) return false;
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     const float t_full = (p.t_full > 0.0f) ? p.t_full : t;
-    const float2 uv_curr_est0 = uv - (1.0f - t_full) * mv_s0.xy;
-    const int2 mv_max = int2(int(p.width) - 1, int(p.height) - 1);
-    const int2 mv_pos = clamp(int2(floor(uv_curr_est0 * float2(float(p.width), float(p.height)))),
-                              int2(0), mv_max);
-    const float4 mv_s1 = mv_read.read(uint2(mv_pos));
-    if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) return false;
-    if (mv_s1.z != 0.0f || mv_s1.w * p.mv_gain > div_thresh) return false;
+    const float2 mv0 = mv_s0.xy * p.mv_gain;
+    float4 mv_s1 = mv_s0;
+    if (dot(mv0, mv0) >= 1e-10f) {
+        const float2 uv_curr_est0 = uv - (1.0f - t_full) * mv_s0.xy;
+        const int2 mv_max = int2(int(p.width) - 1, int(p.height) - 1);
+        const int2 mv_pos = clamp(int2(floor(uv_curr_est0 * float2(float(p.width), float(p.height)))),
+                                  int2(0), mv_max);
+        mv_s1 = mv_read.read(uint2(mv_pos));
+        if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) return false;
+        if (mv_s1.z != 0.0f || mv_s1.w * p.mv_gain > div_thresh) return false;
+    }
     const float2 mv = mv_s1.xy * p.mv_gain;
     const float2 uv_prev = uv + t * mv;
     const float2 uv_curr = uv - (1.0f - t) * mv;
@@ -1036,12 +1041,12 @@ static inline bool mfg_interpolate_pixel_fast(
     const bool oob_curr = (uv_curr.x < 0.0f || uv_curr.x > 1.0f ||
                            uv_curr.y < 0.0f || uv_curr.y > 1.0f);
     if (oob_prev && oob_curr) return false;
-    const float4 c_prev = color_prev.sample(lin, uv_prev);
-    const float4 c_curr = color_curr.sample(lin, uv_curr);
-    const float3 diff = abs(c_prev.rgb - c_curr.rgb);
-    const float residual = dot(diff, float3(0.299f, 0.587f, 0.114f)) +
-                           0.5f * max(max(diff.r, diff.g), diff.b);
-    const float lo = p.ghosting_strictness;
+    const half4 c_prev = half4(color_prev.sample(lin, uv_prev));
+    const half4 c_curr = half4(color_curr.sample(lin, uv_curr));
+    const half3 diff = abs(c_prev.rgb - c_curr.rgb);
+    const half residual = dot(diff, half3(0.299f, 0.587f, 0.114f)) +
+                          half(0.5f) * max(max(diff.r, diff.g), diff.b);
+    const half lo = half(p.ghosting_strictness);
     if (!(residual < lo)) return false;
     if (p.has_splat != 0u && p.splat_w > 0u && p.splat_h > 0u &&
         !(use_tile && tile_moved == 0u) &&
@@ -1064,7 +1069,7 @@ static inline bool mfg_interpolate_pixel_fast(
             const uint src_x = packed & 0x3FFu;
             const uint src_y = (packed >> 10u) & 0x3FFu;
             bool skip = (src_x == uint(splat_sc.x) && src_y == uint(splat_sc.y));
-            if (!skip && residual <= lo * 0.5f) {
+            if (!skip && residual <= lo * half(0.5f)) {
                 const uint splat_key = packed >> 20u;
                 if (p.has_depth != 0u) {
                     if (splat_key <= here_depth_key + 2u) skip = true;
@@ -1077,13 +1082,15 @@ static inline bool mfg_interpolate_pixel_fast(
             if (!skip) return false;
         }
     }
+    half3 out_h;
     if (oob_prev && !oob_curr) {
-        out_rgb = c_curr.rgb;
+        out_h = c_curr.rgb;
     } else if (oob_curr && !oob_prev) {
-        out_rgb = c_prev.rgb;
+        out_h = c_prev.rgb;
     } else {
-        out_rgb = mix(c_prev.rgb, c_curr.rgb, t);
+        out_h = mix(c_prev.rgb, c_curr.rgb, half(t));
     }
+    out_rgb = float3(out_h);
     return true;
 }
 
@@ -1194,6 +1201,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     // v1.2 forward-splat MV override: recover fast-moving surfaces whose
     // current pixel MV is background, using the closest-depth splat winner.
     // ------------------------------------------------------------------
+    bool splat_mv_applied = false;
     if (p.has_splat != 0u) {
         const float2 px_size = float2(float(p.width), float(p.height));
         const MfgSplatResult spl = mfg_lookup_splat_mv(splat_buf, tile, use_tile,
@@ -1234,6 +1242,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
                             (splat_closer || err_f < lo)) ||
                            (splat_closer && err_f < lo * 1.5f));
                     if (accept) {
+                        splat_mv_applied = true;
                         mv = mv_fwd;
                         mv_s2 = spl.mv_s;
                         uv_prev = uv_prev_f;
@@ -1281,6 +1290,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     float3 result_rgb;
     float w_curr = t;
     float shadow_anchor_w = 0.0f;
+    float flat_shadow_floor = 0.0f;
 
     if (oob_prev && !oob_curr) {
         // Previous sample does not exist -> current frame is the only truth.
@@ -1383,17 +1393,13 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
         // photometric residual is high because the previous frame held a fast
         // moving foreground (the now-vacated strip) must show the current
         // background at early t as well, instead of a prev-frame ghost.
-        if (!has_depth_prev && has_depth && p.has_splat != 0u &&
-            !prev_is_occluder && !curr_is_occluder && depth_edge < 0.15f &&
-            residual > hi &&
-            length(mv * float2(float(p.width), float(p.height))) <= 3.0f) {
+        bool vacated_bg = (!has_depth_prev && has_depth && p.has_splat != 0u &&
+                           !prev_is_occluder && !curr_is_occluder && depth_edge < 0.15f &&
+                           residual > hi &&
+                           length(mv * float2(float(p.width), float(p.height))) <= 3.0f);
+        if (vacated_bg) {
             w_hard = 1.0f;
         }
-
-        w_curr = mix(w_hard, t, soft);
-        // v1.0 hot-path polish: reuse the already-fetched c_curr sample for
-        // the high-consistency interior path instead of re-sampling color_curr.
-        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
 
         // ------------------------------------------------------------------
         // v1.2 dynamic shadow / reflection anchor: a stationary shadow cast on
@@ -1404,6 +1410,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
         // ------------------------------------------------------------------
         bool flat_non_occluded = (!prev_is_occluder && !curr_is_occluder &&
                                   depth_edge < 0.15f);
+        float3 anchored_rgb = float3(0.0f);
         if (flat_non_occluded && residual > lo &&
             length(mv * float2(float(p.width), float(p.height))) > 3.0f) {
             float3 c_prev0 = color_prev.sample(lin, uv).rgb;
@@ -1415,10 +1422,35 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
                              smoothstep(lo, hi, residual) *
                              (1.0f - saturate(depth_edge * 6.0f));
             if (shadow_w > 0.01f) {
-                float3 anchored_rgb = mix(c_prev0, c_curr0, t);
-                result_rgb = mix(result_rgb, anchored_rgb, shadow_w);
+                anchored_rgb = mix(c_prev0, c_curr0, t);
                 shadow_anchor_w = shadow_w;
             }
+        }
+
+        // v1.4 smooth non-snapping moving shadow: on truly flat/continuous,
+        // non-occluded surfaces (e.g. an oncoming shadow crossing a static
+        // road) a moving lighting change has no MV of its own, so the hard
+        // temporal select snaps at t = 0.5. Keep a gentle bilateral floor
+        // instead of a binary step; geometry silhouettes/occluders are excluded.
+        float blend_soft = soft;
+        if (has_depth && !vacated_bg && !splat_mv_applied &&
+            !prev_is_occluder && !curr_is_occluder &&
+            !curr_is_bg_edge && !curr_is_fg_edge &&
+            depth_edge < 0.10f && mv_div_px < 1.0f &&
+            residual > lo && residual <= hi && shadow_anchor_w < 0.25f) {
+            float flat_floor = (1.0f - saturate(depth_edge * 10.0f)) *
+                               (1.0f - mv_guard) *
+                               (1.0f - shadow_anchor_w);
+            flat_shadow_floor = saturate(flat_floor);
+            blend_soft = max(soft, 0.55f * flat_floor);
+        }
+
+        w_curr = mix(w_hard, t, blend_soft);
+        // v1.0 hot-path polish: reuse the already-fetched c_curr sample for
+        // the high-consistency interior path instead of re-sampling color_curr.
+        result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
+        if (shadow_anchor_w > 0.01f) {
+            result_rgb = mix(result_rgb, anchored_rgb, shadow_anchor_w);
         }
 
         // Disocclusion hole fill. Hard-selected sample first, then a bilateral fill
@@ -1426,6 +1458,9 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
         float hole = inconsistency * max(mv_guard, max(depth_edge, 0.35f * inconsistency));
         if (shadow_anchor_w > 0.01f) {
             hole *= (1.0f - shadow_anchor_w);
+        }
+        if (flat_shadow_floor > 0.01f) {
+            hole *= (1.0f - flat_shadow_floor);
         }
         if (hole > 0.002f) {
             bool use_curr_side = (w_curr >= 0.5f);
@@ -1452,6 +1487,9 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     float clamp_gate = saturate(max(inconsistency * 2.0f, guard));
     if (shadow_anchor_w > 0.01f) {
         clamp_gate *= (1.0f - shadow_anchor_w);
+    }
+    if (flat_shadow_floor > 0.01f) {
+        clamp_gate *= (1.0f - flat_shadow_floor);
     }
     if (clamp_gate > 0.004f && soft < 0.999f) {
         bool use_curr_nb = (w_curr >= 0.5f);
@@ -1520,32 +1558,35 @@ kernel void mfg_interpolate_frame(
     if (use_tile) {
         base_sc = int2(tgid) * 4 - 1;
         const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
-        for (uint k = ti; k < 36u; k += 256u) {
-            const uint lx = k % 6u;
-            const uint ly = k / 6u;
-            const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
-            const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-            tg_splat[k] = splat_buf[uint(gy) * p.splat_w + uint(gx)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ti == 0u) {
+        // v1.4: SIMD-group parallel tile metadata reduction during the load.
+        const uint simd_group = ti >> 5u;
+        if (simd_group == 0u) {
+            const uint lane = ti & 31u;
             uint moved = 0u;
             uint max_key = 0u;
-            for (uint c = 0u; c < 36u; ++c) {
-                const uint pk = tg_splat[c];
-                if (pk != 0u) {
-                    max_key = max(max_key, pk >> 20u);
+            for (uint rep = 0u; rep < 2u; ++rep) {
+                const uint c = lane + rep * 32u;
+                if (rep == 0u || lane < 4u) {
                     const uint lx = c % 6u;
                     const uint ly = c / 6u;
                     const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
                     const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-                    const uint sx = pk & 0x3FFu;
-                    const uint sy = (pk >> 10u) & 0x3FFu;
-                    if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    const uint pk = splat_buf[uint(gy) * p.splat_w + uint(gx)];
+                    tg_splat[c] = pk;
+                    if (pk != 0u) {
+                        max_key = max(max_key, pk >> 20u);
+                        const uint sx = pk & 0x3FFu;
+                        const uint sy = (pk >> 10u) & 0x3FFu;
+                        if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    }
                 }
             }
-            tg_moved[0] = moved;
-            tg_max_key[0] = max_key;
+            const uint any_moved = simd_or(moved);
+            const uint group_max = simd_max(max_key);
+            if (lane == 0u) {
+                tg_moved[0] = any_moved;
+                tg_max_key[0] = group_max;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1563,7 +1604,7 @@ kernel void mfg_interpolate_frame(
     }
 
     // Motion vector convention: mv points from curr pixel -> prev pixel (uv_prev = uv_curr + mv).
-    float4 mv_s0 = mv_field.sample(lin, uv);
+    float4 mv_s0 = mv_read.read(gid);
     const float d_here = (p.has_depth != 0u) ? depth_tex.sample(nea, uv).x : 0.0f;
     const uint here_depth_key = (p.has_depth != 0u) ? mfg_depth_key(d_here, p.reversed_z) : 0u;
     const uint moved_flag = use_tile ? tg_moved[0] : 0u;
@@ -1623,36 +1664,37 @@ kernel void mfg_interpolate_burst(
     if (use_tile) {
         base_sc = int2(tgid) * 4 - 1;
         const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
-        const uint total_cells = p.out_count * 36u;
-        for (uint k = ti; k < total_cells; k += 256u) {
-            const uint u = k / 36u;
-            const uint c = k - u * 36u;
-            const uint lx = c % 6u;
-            const uint ly = c / 6u;
-            const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
-            const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-            tg_splat[u][c] = splat_buf[u * p.splat_slice_stride +
-                                       uint(gy) * p.splat_w + uint(gx)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ti < p.out_count) {
+        // v1.4: each 32-lane SIMD group loads + reduces one slice (group 0 also
+        // handles slice 8 when out_count == 9), eliminating the serial 36-cell loop.
+        const uint simd_group = ti >> 5u;
+        const uint lane = ti & 31u;
+        for (uint u = simd_group; u < p.out_count; u += 8u) {
             uint moved = 0u;
             uint max_key = 0u;
-            for (uint c = 0u; c < 36u; ++c) {
-                const uint pk = tg_splat[ti][c];
-                if (pk != 0u) {
-                    max_key = max(max_key, pk >> 20u);
+            for (uint rep = 0u; rep < 2u; ++rep) {
+                const uint c = lane + rep * 32u;
+                if (rep == 0u || lane < 4u) {
                     const uint lx = c % 6u;
                     const uint ly = c / 6u;
                     const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
                     const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-                    const uint sx = pk & 0x3FFu;
-                    const uint sy = (pk >> 10u) & 0x3FFu;
-                    if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    const uint pk = splat_buf[u * p.splat_slice_stride +
+                                               uint(gy) * p.splat_w + uint(gx)];
+                    tg_splat[u][c] = pk;
+                    if (pk != 0u) {
+                        max_key = max(max_key, pk >> 20u);
+                        const uint sx = pk & 0x3FFu;
+                        const uint sy = (pk >> 10u) & 0x3FFu;
+                        if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    }
                 }
             }
-            tg_moved[ti] = moved;
-            tg_max_key[ti] = max_key;
+            const uint any_moved = simd_or(moved);
+            const uint group_max = simd_max(max_key);
+            if (lane == 0u) {
+                tg_moved[u] = any_moved;
+                tg_max_key[u] = group_max;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1672,7 +1714,7 @@ kernel void mfg_interpolate_burst(
         return;
     }
 
-    float4 mv_s0 = mv_field.sample(lin, uv);
+    float4 mv_s0 = mv_read.read(gid);
     const float d_here = (p.has_depth != 0u) ? depth_tex.sample(nea, uv).x : 0.0f;
     const uint here_depth_key = (p.has_depth != 0u) ? mfg_depth_key(d_here, p.reversed_z) : 0u;
     const int2 splat_sc = (p.has_splat != 0u && p.splat_w > 0u && p.splat_h > 0u)
@@ -1744,12 +1786,15 @@ static inline bool mfg_extrapolate_pixel_fast(
     if (p.has_depth_prev != 0u) return false;
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     const float2 mv0 = mv_s0.xy * p.mv_gain;
-    const float2 uv_s0 = uv + alpha * mv0;
-    const int2 mv_max = int2(int(p.width) - 1, int(p.height) - 1);
-    const int2 mv_pos = clamp(int2(floor(uv_s0 * float2(float(p.width), float(p.height)))),
-                              int2(0), mv_max);
-    const float4 mv_s1 = mv_read.read(uint2(mv_pos));
-    if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) return false;
+    float4 mv_s1 = mv_s0;
+    if (dot(mv0, mv0) >= 1e-10f) {
+        const float2 uv_s0 = uv + alpha * mv0;
+        const int2 mv_max = int2(int(p.width) - 1, int(p.height) - 1);
+        const int2 mv_pos = clamp(int2(floor(uv_s0 * float2(float(p.width), float(p.height)))),
+                                  int2(0), mv_max);
+        mv_s1 = mv_read.read(uint2(mv_pos));
+        if (any(abs(mv_s1.xy - mv_s0.xy) > 1e-5f)) return false;
+    }
     const float2 mv = mv_s1.xy * p.mv_gain;
     const float depth_edge = max(mv_s0.z, mv_s1.z);
     const float mv_div_px = max(mv_s0.w, mv_s1.w) * p.mv_gain;
@@ -1809,7 +1854,7 @@ static inline bool mfg_extrapolate_pixel_fast(
         near_border_exit) {
         return false;
     }
-    out_rgb = color_curr.sample(lin, uv_src).rgb;
+    out_rgb = float3(half4(color_curr.sample(lin, uv_src)).rgb);
     return true;
 }
 
@@ -2178,32 +2223,34 @@ kernel void mfg_extrapolate_frame(
     if (use_tile) {
         base_sc = int2(tgid) * 4 - 1;
         const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
-        for (uint k = ti; k < 36u; k += 256u) {
-            const uint lx = k % 6u;
-            const uint ly = k / 6u;
-            const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
-            const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-            tg_splat[k] = splat_buf[uint(gy) * p.splat_w + uint(gx)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ti == 0u) {
+        const uint simd_group = ti >> 5u;
+        if (simd_group == 0u) {
+            const uint lane = ti & 31u;
             uint moved = 0u;
             uint max_key = 0u;
-            for (uint c = 0u; c < 36u; ++c) {
-                const uint pk = tg_splat[c];
-                if (pk != 0u) {
-                    max_key = max(max_key, pk >> 20u);
+            for (uint rep = 0u; rep < 2u; ++rep) {
+                const uint c = lane + rep * 32u;
+                if (rep == 0u || lane < 4u) {
                     const uint lx = c % 6u;
                     const uint ly = c / 6u;
                     const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
                     const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-                    const uint sx = pk & 0x3FFu;
-                    const uint sy = (pk >> 10u) & 0x3FFu;
-                    if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    const uint pk = splat_buf[uint(gy) * p.splat_w + uint(gx)];
+                    tg_splat[c] = pk;
+                    if (pk != 0u) {
+                        max_key = max(max_key, pk >> 20u);
+                        const uint sx = pk & 0x3FFu;
+                        const uint sy = (pk >> 10u) & 0x3FFu;
+                        if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    }
                 }
             }
-            tg_moved[0] = moved;
-            tg_max_key[0] = max_key;
+            const uint any_moved = simd_or(moved);
+            const uint group_max = simd_max(max_key);
+            if (lane == 0u) {
+                tg_moved[0] = any_moved;
+                tg_max_key[0] = group_max;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -2223,7 +2270,7 @@ kernel void mfg_extrapolate_frame(
         return;
     }
 
-    const float4 mv_s0 = mv_field.sample(lin, uv);
+    const float4 mv_s0 = mv_read.read(gid);
     const float d_here = has_depth ? depth_tex.sample(nea, uv).x : 0.0f;
     const uint d_here_key = has_depth ? mfg_depth_key(d_here, p.reversed_z) : 0u;
     const bool accel_active = (accel_state[0] != 0u);
@@ -2286,36 +2333,35 @@ kernel void mfg_extrapolate_burst(
     if (use_tile) {
         base_sc = int2(tgid) * 4 - 1;
         const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
-        const uint total_cells = p.out_count * 36u;
-        for (uint k = ti; k < total_cells; k += 256u) {
-            const uint u = k / 36u;
-            const uint c = k - u * 36u;
-            const uint lx = c % 6u;
-            const uint ly = c / 6u;
-            const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
-            const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-            tg_splat[u][c] = splat_buf[u * p.splat_slice_stride +
-                                       uint(gy) * p.splat_w + uint(gx)];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (ti < p.out_count) {
+        const uint simd_group = ti >> 5u;
+        const uint lane = ti & 31u;
+        for (uint u = simd_group; u < p.out_count; u += 8u) {
             uint moved = 0u;
             uint max_key = 0u;
-            for (uint c = 0u; c < 36u; ++c) {
-                const uint pk = tg_splat[ti][c];
-                if (pk != 0u) {
-                    max_key = max(max_key, pk >> 20u);
+            for (uint rep = 0u; rep < 2u; ++rep) {
+                const uint c = lane + rep * 32u;
+                if (rep == 0u || lane < 4u) {
                     const uint lx = c % 6u;
                     const uint ly = c / 6u;
                     const int gx = clamp(base_sc.x + int(lx), 0, nmax.x);
                     const int gy = clamp(base_sc.y + int(ly), 0, nmax.y);
-                    const uint sx = pk & 0x3FFu;
-                    const uint sy = (pk >> 10u) & 0x3FFu;
-                    if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    const uint pk = splat_buf[u * p.splat_slice_stride +
+                                               uint(gy) * p.splat_w + uint(gx)];
+                    tg_splat[u][c] = pk;
+                    if (pk != 0u) {
+                        max_key = max(max_key, pk >> 20u);
+                        const uint sx = pk & 0x3FFu;
+                        const uint sy = (pk >> 10u) & 0x3FFu;
+                        if (sx != uint(gx) || sy != uint(gy)) moved = 1u;
+                    }
                 }
             }
-            tg_moved[ti] = moved;
-            tg_max_key[ti] = max_key;
+            const uint any_moved = simd_or(moved);
+            const uint group_max = simd_max(max_key);
+            if (lane == 0u) {
+                tg_moved[u] = any_moved;
+                tg_max_key[u] = group_max;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -2338,7 +2384,7 @@ kernel void mfg_extrapolate_burst(
         return;
     }
 
-    const float4 mv_s0 = mv_field.sample(lin, uv);
+    const float4 mv_s0 = mv_read.read(gid);
     const float d_here = has_depth ? depth_tex.sample(nea, uv).x : 0.0f;
     const uint d_here_key = has_depth ? mfg_depth_key(d_here, p.reversed_z) : 0u;
     const bool accel_active = (accel_state[0] != 0u);

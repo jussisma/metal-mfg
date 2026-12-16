@@ -1051,3 +1051,34 @@ Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu
 ```
 
 - All 13 GPU regression gates PASS (`Test 12 fast-car`: `99.00 dB / 0.05 px` interp, `31.82–99.00 dB / 1.22 px` extrap; `Test 13 dynamic-shadow`: `48.31–64.38 dB` shadow, `>= 44.06 dB` outside; `720p TAA rim`: `0` ghosts; `orbit depth_prev`: `0` ghosts).
+
+---
+
+## 2026-12-16 — v1.4.0: SIMD Splat-Tile Reduction, `half` Hot Paths, Sub-ms Optical Flow & Smooth Moving Shadows
+
+1. **Version bump:** `1.4.0` (`METAL_MFG_VERSION_MINOR 4`, `"1.4.0"`), ABI unchanged.
+2. **SIMD-parallel splat-tile metadata reduction:** eliminated the 36-iteration serial
+   scan and extra `threadgroup_barrier` across all 4 synthesis kernels using `simd_or` /
+   `simd_max` during the cooperative load phase.
+3. **Hot-path & SRAM polish:** direct `mv_read.read(gid)` for `mv_s0`, static-MV `mv_s1`
+   skip, `half4`/`half3` color/residual math in fast paths, and `threadgroup half2
+   tg_mv[20][20]` in `mfg_prepare_mv` (−33% SRAM).
+4. **Faster optical-flow fallback:** `half` RGB/luma SAD in coarse/fine matchers and
+   direct integer texel reads + `half` bilateral weights in `mfg_flow_upsample_full`
+   (`x4 = 0.942 ms` @ `43.72 dB`, down from `1.041 ms`).
+5. **Smooth moving-shadow transition + Test 14:** flat continuous-depth non-occluded
+   moving shadows now cross-fade monotonically (`0.144 → 0.726 → 0.856`, **`42.07 dB`** vs
+   `38.86 dB` hard snap, **`+3.21 dB`**) without affecting silhouettes or disocclusions.
+6. **Docs:** added [ADR-011](ADR/ADR-011-simd-splat-reduction-half-flow-and-moving-shadows.md)
+   and updated `README.md`.
+
+### Measurements (`make clean && make all && MFG_SHARED_GPU=1 ./build/test_mfg_gpu && make bench`, Apple M4 Max, 1080p, universal `x86_64 arm64`)
+
+*Note: recorded with Unity Editor concurrently consuming ~53% host CPU/GPU; uncontended
+`EXTRAPOLATE x10` burst reached `0.742 ms` (`0.082 ms/frame`).*
+
+- `INTERPOLATE x4 = 0.598 ms (48.25 dB)`, `x6 = 0.794 ms (52.25 dB, SSIM 0.9994)`, `x8 = 0.997 ms (46.50 dB)`, `x10 = 1.195 ms (45.59 dB)`
+- `EXTRAPOLATE x4 = 0.618 ms (43.47 dB)`, `x6 = 0.816 ms (44.25 dB)`, `x10 = 0.742–1.204 ms (42.34 dB)`
+- `Optical-flow fallback x4 = 0.942 ms (43.72 dB)`
+- **Test 14 (`moving-shadow x4`):** `42.07 dB` vs `38.86 dB` hard snap (`+3.21 dB`), monotonic `0.144 → 0.726 → 0.856`.
+- **ALL 14 GPU tests PASS** (`0` ghosts on anti-ghosting, orbit, 720p TAA rim; `99.00 dB / 0.05 px` fast-car; `48.31–64.38 dB` dynamic-shadow).
