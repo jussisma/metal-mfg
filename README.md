@@ -52,7 +52,11 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
   — v1.4.0 SIMD-parallel splat-tile reduction, direct `mv_read.read(gid)`,
   `half2` MV prep SRAM, sub-1 ms `half` optical-flow fallback, and smooth
   moving-shadow cross-fade (`+3.21 dB`, `INTERP x6 = 0.794 ms`, `EXTRAP x10 = 0.742 ms`).
-- [`docs/CHRONICLE.md`](docs/CHRONICLE.md) — dated engineering log `v0.1 → v1.4`
+- [`docs/ADR/ADR-012-burst-pso-specialization-hdr-residual-and-1440p.md`](docs/ADR/ADR-012-burst-pso-specialization-hdr-residual-and-1440p.md)
+  — v1.5.0 `MTLFunctionConstantValues` unrolled burst specialization, HDR-safe
+  peak-normalized photometric residuals (zero `[0, 1]` clamping), and Test 15
+  (`2560×1440` `RGBA16Float` HDR `x4` in `0.964–1.079 ms`, `50.07–68.87 dB`).
+- [`docs/CHRONICLE.md`](docs/CHRONICLE.md) — dated engineering log `v0.1 → v1.5`
   with verified Apple M4 Max GPU benchmarks, PSNR/SSIM tables and lessons learned.
 
 ## Design
@@ -73,24 +77,25 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
 - **Single-Owner Monotonic Presenter (`include/metal_mfg_presenter.h`):** snapshots frame inputs into a private ring, paces subframes monotonically on a dedicated serial queue (dropping stale intermediates whenever a new real frame arrives), and composites crisp un-warped UI textures on every frame (`monotonic_violations == 0`).
 - **Universal Binary:** `libmetal_mfg.dylib` builds cleanly for both `arm64` and `x86_64` with the MSL 3.2 shaders embedded and zero warnings under `-Wall -Wextra -Werror`.
 
-## Performance & Quality (v1.4.0 — Apple M4 Max, 40-core GPU, 1920×1080)
+## Performance & Quality (v1.5.0 — Apple M4 Max, 40-core GPU, 1920×1080 & 2560×1440 HDR)
 
-Measured via `make bench` (best of 5 bursts; recorded concurrently with an active editor
-workload on the GPU — uncontended `EXTRAPOLATE x10` hit **`0.742 ms` (`0.082 ms/frame`)**;
-PSNR/SSIM/ghost counts are deterministic and exact):
+Measured via `make bench` and `test_mfg_gpu` (best of 5 bursts; recorded concurrently with
+an active editor workload on the GPU — PSNR/SSIM/ghost counts are deterministic and exact):
 
-| Mode | Mult | Gen Frames | Burst GPU (`v1.4.0`) | Speedup vs `v1.2.0` | PSNR avg (`v1.4.0`) | Delta vs `v1.1.0` | SSIM | Holdback (@ 30 FPS) |
+| Mode | Mult | Gen Frames | Burst GPU (`v1.5.0`) | Speedup vs `v1.2.0` | PSNR avg (`v1.5.0`) | Delta vs `v1.1.0` | SSIM | Holdback (@ 30 FPS) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `INTERPOLATE` | `4x` | 3 | **0.598 ms** | **−27.8 %** | **48.25 dB** | **+9.00 dB** | **0.9984** | 25.00 ms |
-| `INTERPOLATE` | `6x` | 5 | **0.794 ms** | **−32.4 %** | **52.25 dB** | **+12.28 dB** | **0.9994** | 27.78 ms |
-| `INTERPOLATE` | `8x` | 7 | **0.997 ms** | **−6.6 %** | **46.50 dB** | **+5.69 dB** | **0.9983** | 29.17 ms |
-| `INTERPOLATE` | `10x` | 9 | **1.195 ms** (`0.133 ms/f`) | **−2.5 %** | **45.59 dB** | **+4.45 dB** | **0.9982** | 30.00 ms |
-| `EXTRAPOLATE` | `4x` | 3 | **0.618 ms** (`0.482` idle) | **−13.2 %** | **43.47 dB** | **+4.55 dB** | **0.9973** | **0.00 ms** |
-| `EXTRAPOLATE` | `6x` | 5 | **0.816 ms** (`0.665` idle) | **−17.1 %** | **44.25 dB** | **+4.71 dB** | **0.9983** | **0.00 ms** |
-| `EXTRAPOLATE` | `10x` | 9 | **0.742 ms** (`0.082 ms/f` idle) | **−26.1 %** | **42.34 dB** | **+3.61 dB** | **0.9973** | **0.00 ms** |
+| `INTERPOLATE` | `4x` | 3 | **0.602 ms** | **−27.3 %** | **48.25 dB** | **+9.00 dB** | **0.9984** | 25.00 ms |
+| `INTERPOLATE` | `6x` | 5 | **0.798 ms** | **−32.0 %** | **52.25 dB** | **+12.28 dB** | **0.9994** | 27.78 ms |
+| `INTERPOLATE` | `8x` | 7 | **0.999 ms** | **−6.4 %** | **46.50 dB** | **+5.69 dB** | **0.9983** | 29.17 ms |
+| `INTERPOLATE` | `10x` | 9 | **1.183 ms** (`0.131 ms/f`) | **−3.5 %** | **45.59 dB** | **+4.45 dB** | **0.9982** | 30.00 ms |
+| `EXTRAPOLATE` | `4x` | 3 | **0.613 ms** | **−13.9 %** | **43.47 dB** | **+4.55 dB** | **0.9973** | **0.00 ms** |
+| `EXTRAPOLATE` | `6x` | 5 | **0.811 ms** | **−17.6 %** | **44.25 dB** | **+4.71 dB** | **0.9983** | **0.00 ms** |
+| `EXTRAPOLATE` | `10x` | 9 | **0.799 ms** (`0.089 ms/f`) | **−20.4 %** | **42.34 dB** | **+3.61 dB** | **0.9973** | **0.00 ms** |
 
-Additional `v1.4.0` highlights (`ALL 14 GPU TESTS PASSED`):
-- **Optical-flow fallback (`mv=NULL, depth=NULL`):** `x4` **`0.942 ms`** (**sub-1 ms!**, `43.72 dB`), `x2` `0.997 ms` (`42.44 dB`).
+Additional `v1.5.0` highlights (`ALL 15 GPU TESTS PASSED`; Hybrid MTLFX 720p-depth sub-test skipped gracefully as unsupported by `MTLFXFrameInterpolator`):
+- **Test 15 — `2560×1440` `RGBA16Float` HDR (`x4 INTERP`):** burst GPU **`0.964–1.079 ms`**, tone-mapped PSNR **`50.07 / 58.16 / 68.87 dB`**, `min_peak = 4.000 linear`, `318,350` bright pixels `> 3.5 linear`, **zero `[0, 1]` clamping**.
+- **Optical-flow fallback (`mv=NULL, depth=NULL @ 1080p`):** `x4` **`0.884 ms`** (**sub-1 ms!**, `43.72 dB`), `x2` **`0.901 ms`** (`42.44 dB`).
+- **Scene-cut guard bypass (`x10 EXTRAPOLATE`):** **`0.497 ms`** (`99.00 dB`, `0` false triggers).
 - **Test 14 — Moving Traffic Shadow on Fast Road (`x4`):** **`42.07 dB`** vs `38.86 dB` hard binary snap (**`+3.21 dB`**), smooth monotonic blend `0.144 → 0.726 → 0.856`.
 
 Additional verified `v1.2.0` regression gates (`test_mfg_gpu` — ALL PASS):

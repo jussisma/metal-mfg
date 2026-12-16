@@ -105,13 +105,19 @@ typedef struct MfgCutParams {
     uint32_t _pad;
 } MfgCutParams;
 
+#define MFG_BURST_SPEC_SLOTS (2u * 10u * 2u * 2u)
+
 struct MetalMfgContext {
     id<MTLDevice> device;
+    id<MTLLibrary> shader_library;
     id<MTLComputePipelineState> pso_prepare_mv;
     id<MTLComputePipelineState> pso_interpolate;
     id<MTLComputePipelineState> pso_interpolate_burst;
     id<MTLComputePipelineState> pso_extrapolate;
     id<MTLComputePipelineState> pso_extrapolate_burst;
+    // v1.5: specialized burst pipelines keyed by
+    // (is_extrap, out_count, has_depth, has_depth_prev).
+    id<MTLComputePipelineState> burst_spec_psos[MFG_BURST_SPEC_SLOTS];
     id<MTLComputePipelineState> pso_flow_luma_half;
     id<MTLComputePipelineState> pso_flow_luma_coarse;
     id<MTLComputePipelineState> pso_flow_match_coarse;
@@ -176,6 +182,79 @@ static NSString *load_shader_source(void) {
     return [NSString stringWithUTF8String:MFG_SHADER_EMBED];
 }
 
+static id<MTLLibrary> load_shader_library(id<MTLDevice> device, NSError **err) {
+    NSString *src = load_shader_source();
+    if (!src) {
+        if (err) {
+            NSDictionary *info = @{NSLocalizedDescriptionKey:
+                @"could not locate shaders/mfg_interpolate.metal"};
+            *err = [NSError errorWithDomain:@"MetalMfg" code:1 userInfo:info];
+        }
+        return nil;
+    }
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    opts.languageVersion = MTLLanguageVersion3_2;
+    return [device newLibraryWithSource:src options:opts error:err];
+}
+
+static id<MTLFunction> new_burst_function(
+    id<MTLLibrary> lib,
+    bool is_extrap,
+    uint32_t out_count,
+    bool has_depth,
+    bool has_depth_prev,
+    NSError **err
+) {
+    MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
+    uint32_t count = out_count;
+    bool bd = has_depth;
+    bool bp = has_depth_prev;
+    [cv setConstantValue:&count type:MTLDataTypeUInt atIndex:0];
+    [cv setConstantValue:&bd type:MTLDataTypeBool atIndex:1];
+    [cv setConstantValue:&bp type:MTLDataTypeBool atIndex:2];
+    NSString *name = is_extrap ? @"mfg_extrapolate_burst" : @"mfg_interpolate_burst";
+    return [lib newFunctionWithName:name constantValues:cv error:err];
+}
+
+static uint32_t burst_spec_index(bool is_extrap, uint32_t out_count,
+                                 bool has_depth, bool has_depth_prev) {
+    return ((((is_extrap ? 1u : 0u) * 10u + out_count) * 2u +
+             (has_depth ? 1u : 0u)) * 2u + (has_depth_prev ? 1u : 0u));
+}
+
+static id<MTLComputePipelineState> get_burst_spec_pso(
+    MetalMfgContext *ctx,
+    bool is_extrap,
+    uint32_t out_count,
+    bool has_depth,
+    bool has_depth_prev
+) {
+    if (!ctx || out_count < 1u || out_count > 9u) return nil;
+    const uint32_t slot = burst_spec_index(is_extrap, out_count, has_depth, has_depth_prev);
+    if (ctx->burst_spec_psos[slot]) return ctx->burst_spec_psos[slot];
+    if (!ctx->shader_library) return nil;
+    NSError *err = nil;
+    id<MTLFunction> fn = new_burst_function(ctx->shader_library, is_extrap, out_count,
+                                            has_depth, has_depth_prev, &err);
+    if (!fn) {
+        fprintf(stderr, "[metal-mfg] burst specialized function failed (%s x%u d=%d dp=%d): %s\n",
+                is_extrap ? "extrap" : "interp", (unsigned)out_count,
+                has_depth ? 1 : 0, has_depth_prev ? 1 : 0,
+                err ? err.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    id<MTLComputePipelineState> pso =
+        [ctx->device newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "[metal-mfg] burst specialized pipeline failed (%s x%u): %s\n",
+                is_extrap ? "extrap" : "interp", (unsigned)out_count,
+                err ? err.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    ctx->burst_spec_psos[slot] = pso;
+    return pso;
+}
+
 static id<MTLTexture> mfg_make_private_texture(id<MTLDevice> device, uint32_t w, uint32_t h, MTLPixelFormat fmt) {
     MTLTextureDescriptor *d =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
@@ -197,18 +276,10 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
     @autoreleasepool {
         id<MTLDevice> device = (__bridge id<MTLDevice>)mtl_device;
         NSError *err = nil;
-
-        NSString *src = load_shader_source();
-        if (!src) {
-            fprintf(stderr, "[metal-mfg] could not locate shaders/mfg_interpolate.metal\n");
-            return NULL;
-        }
-
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        opts.languageVersion = MTLLanguageVersion3_2;
-        id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
+        id<MTLLibrary> lib = load_shader_library(device, &err);
         if (!lib) {
-            fprintf(stderr, "[metal-mfg] MSL compile failed: %s\n", err.localizedDescription.UTF8String);
+            fprintf(stderr, "[metal-mfg] MSL compile failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "no shader source");
             return NULL;
         }
 
@@ -232,9 +303,19 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         id<MTLFunction> fns[15] = {nil};
         id<MTLComputePipelineState> psos[15] = {nil};
         for (NSUInteger i = 0; i < fn_names.count; ++i) {
-            fns[i] = [lib newFunctionWithName:fn_names[i]];
+            if (i == 2u || i == 4u) {
+                // v1.5: functional burst entry points consume function constants;
+                // dynamic fallback uses FC_BURST_COUNT = 0 and runtime p fields.
+                fns[i] = new_burst_function(lib, i == 4u, 0u, false, false, &err);
+            } else {
+                fns[i] = [lib newFunctionWithName:fn_names[i]];
+            }
             if (!fns[i]) {
-                fprintf(stderr, "[metal-mfg] missing compute entry point %s\n", fn_names[i].UTF8String);
+                fprintf(stderr, "[metal-mfg] missing compute entry point %s%s%s\n",
+                        fn_names[i].UTF8String,
+                        (i == 2u || i == 4u) ? ": " : "",
+                        (i == 2u || i == 4u) && err
+                            ? err.localizedDescription.UTF8String : "");
                 return NULL;
             }
             psos[i] = [device newComputePipelineStateWithFunction:fns[i] error:&err];
@@ -294,6 +375,7 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
 
         MetalMfgContext *ctx = (MetalMfgContext *)calloc(1, sizeof(MetalMfgContext));
         ctx->device = device;
+        ctx->shader_library = lib;
         ctx->pso_prepare_mv = psos[0];
         ctx->pso_interpolate = psos[1];
         ctx->pso_interpolate_burst = psos[2];
@@ -344,6 +426,16 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
             }
         }
         ctx->cut_buf_idx = 0u;
+        // v1.5: eagerly compile the hottest specialized burst combinations
+        // (x4/x6/x10 with depth_curr, single-frame depth) for this context mode.
+        const bool pre_extrap = (config->mode == METAL_MFG_MODE_EXTRAPOLATE);
+        const uint32_t max_out = config->multiplier - 1u;
+        const uint32_t hot_counts[3] = {3u, 5u, 9u};
+        for (int hi = 0; hi < 3; ++hi) {
+            if (hot_counts[hi] <= max_out) {
+                (void)get_burst_spec_pso(ctx, pre_extrap, hot_counts[hi], true, false);
+            }
+        }
         return ctx;
     }
 }
@@ -368,6 +460,10 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
         ctx->mtlfx_scratch = nil;
         ctx->mtlfx_interp = nil;
 #endif
+        for (uint32_t i = 0; i < MFG_BURST_SPEC_SLOTS; ++i) {
+            ctx->burst_spec_psos[i] = nil;
+        }
+        ctx->shader_library = nil;
         ctx->pso_splat_mv_burst = nil;
         ctx->pso_splat_clear = nil;
         ctx->pso_flow_upsample = nil;
@@ -786,8 +882,13 @@ static void encode_interp_burst_dispatch(
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
     id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
     id<MTLTexture> default_out = (__bridge id<MTLTexture>)out_textures[0];
+    id<MTLComputePipelineState> burst_pso =
+        get_burst_spec_pso(ctx, false, out_count,
+                           inputs->depth_curr != NULL,
+                           inputs->depth_prev != NULL);
+    if (!burst_pso) burst_pso = ctx->pso_interpolate_burst;
 
-    [enc setComputePipelineState:ctx->pso_interpolate_burst];
+    [enc setComputePipelineState:burst_pso];
     [enc setTexture:(__bridge id<MTLTexture>)inputs->color_prev atIndex:0];
     [enc setTexture:(__bridge id<MTLTexture>)inputs->color_curr atIndex:1];
     [enc setTexture:ctx->mv_prepared atIndex:2];
@@ -917,8 +1018,13 @@ static void encode_extrap_burst_dispatch(
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
     id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
     id<MTLTexture> default_out = (__bridge id<MTLTexture>)out_textures[0];
+    id<MTLComputePipelineState> burst_pso =
+        get_burst_spec_pso(ctx, true, out_count,
+                           inputs->depth_curr != NULL,
+                           inputs->depth_prev != NULL);
+    if (!burst_pso) burst_pso = ctx->pso_extrapolate_burst;
 
-    [enc setComputePipelineState:ctx->pso_extrapolate_burst];
+    [enc setComputePipelineState:burst_pso];
     [enc setTexture:color_prev atIndex:0];
     [enc setTexture:color_curr atIndex:1];
     [enc setTexture:ctx->mv_prepared atIndex:2];

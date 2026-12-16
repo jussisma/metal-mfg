@@ -1082,3 +1082,53 @@ Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu
 - `Optical-flow fallback x4 = 0.942 ms (43.72 dB)`
 - **Test 14 (`moving-shadow x4`):** `42.07 dB` vs `38.86 dB` hard snap (`+3.21 dB`), monotonic `0.144 → 0.726 → 0.856`.
 - **ALL 14 GPU tests PASS** (`0` ghosts on anti-ghosting, orbit, 720p TAA rim; `99.00 dB / 0.05 px` fast-car; `48.31–64.38 dB` dynamic-shadow).
+
+---
+
+## 2026-12-16 — v1.5.0: Burst `MTLFunctionConstantValues` Specialization, HDR-Safe Photometric Residuals & 1440p FP16 HDR Gate
+
+1. **Version bump:** `1.5.0` (`METAL_MFG_VERSION_MINOR 5`, `"1.5.0"`), public ABI unchanged.
+2. **Compile-time burst PSO specialization (`FC_BURST_COUNT`, `FC_HAS_DEPTH`, `FC_HAS_DEPTH_PREV`):**
+   - Unrolled fixed-count burst loops with compile-time output-slot writes (`MFG_WRITE_OUTPUT_INDEX`)
+     eliminating dynamic 9-way output switches and dead depth branches.
+   - Lazy 80-slot PSO cache (`burst_spec_psos`) keyed by `(is_extrap, out_count, has_depth,
+     has_depth_prev)`, eager precompile for hot `x4 / x6 / x10` counts in `metal_mfg_create()`,
+     clean release in `metal_mfg_destroy()`.
+3. **HDR-safe peak-normalized photometric residuals (`mfg_hdr_scale` / `mfg_hdr_scale_half`):**
+   - Scales residuals by `1 / max(1, peak)` only when linear brightness exceeds `1.0`, leaving
+     all SDR `[0, 1]` paths bit-identical while preventing false rejections on HDR emitters and
+     keeping linear FP16 output completely unclamped.
+4. **Test 15 (`2560×1440` `RGBA16Float` HDR `x4 INTERP`):**
+   - Validates `4.0 / 3.6 / 2.8` linear emitters + textured scrolling road + `60 px/frame`
+     foreground vehicle at `1440p` FP16 HDR.
+5. **Docs:** added [ADR-012](ADR/ADR-012-burst-pso-specialization-hdr-residual-and-1440p.md)
+   and updated `README.md`.
+
+### Measurements (`make clean && make all && MFG_SHARED_GPU=1 ./build/test_mfg_gpu && make bench`, Apple M4 Max, universal `x86_64 arm64`)
+
+*Note: recorded with an unrelated Unity Editor process concurrently consuming ~53% host CPU/GPU;
+all quality metrics are deterministic. Hybrid MTLFX 720p-depth mixed-resolution sub-test skipped
+gracefully as unsupported by `MTLFXFrameInterpolator`.*
+
+```
+metal-mfg 1.5.0 benchmark | GPU: Apple M4 Max | 1920x1080 | best of 5 bursts
+Mode          Mult  Frames   Burst GPU ms     ms/frame  PSNR avg dB  PSNR min dB       SSIM     Holdback ms
+------------------------------------------------------------------------------------------------------
+INTERPOLATE      2x       1          0.350        0.350        54.01        54.01     0.9997           16.67
+INTERPOLATE      3x       2          0.485        0.243        48.24        38.87     0.9992           22.22
+INTERPOLATE      4x       3          0.602        0.201        48.25        40.60     0.9984           25.00
+INTERPOLATE      6x       5          0.798        0.160        52.25        38.87     0.9994           27.78
+INTERPOLATE      8x       7          0.999        0.143        46.50        39.03     0.9983           29.17
+INTERPOLATE     10x       9          1.183        0.131        45.59        37.62     0.9982           30.00
+EXTRAPOLATE      2x       1          0.351        0.351        44.94        44.94     0.9982            0.00
+EXTRAPOLATE      3x       2          0.461        0.230        44.22        40.77     0.9984            0.00
+EXTRAPOLATE      4x       3          0.613        0.204        43.47        39.50     0.9973            0.00
+EXTRAPOLATE      6x       5          0.811        0.162        44.25        38.89     0.9983            0.00
+EXTRAPOLATE      8x       7          0.991        0.142        42.62        37.93     0.9972            0.00
+EXTRAPOLATE     10x       9          0.799        0.089        42.34        37.70     0.9973            0.00
+Scene-cut guard (x10 EXTRAPOLATE, bogus MVs): cuts_detected=6 | bypass burst_gpu=0.497 ms | min_PSNR=99.00 dB | false triggers=0
+```
+
+- **Optical-flow fallback (`mv=NULL, depth=NULL @ 1080p`):** `x2 = 0.901 ms` (`42.44 dB`), `x4 = 0.884 ms` (`43.72 dB`).
+- **Test 15 (`2560×1440` `RGBA16Float` HDR `x4 INTERP`):** burst GPU **`0.964–1.079 ms`**, tone-mapped PSNR **`50.07 / 58.16 / 68.87 dB`**, `min_peak = 4.000 linear`, `318,350` bright pixels `> 3.5 linear`, **zero `[0, 1]` clamping**.
+- **ALL 15 GPU tests PASS** (`git diff --check` clean, universal `x86_64 arm64`).

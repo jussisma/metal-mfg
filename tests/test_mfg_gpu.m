@@ -655,6 +655,191 @@ static void render_shadow14_scene(
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1.5 Test 15: 2560x1440 RGBA16Float HDR interpolation gate.
+// Panning textured road (0.15..0.55 linear) with bright HDR headlight/specular
+// bands (4.0, 3.6, 2.8 linear nits) and a foreground vehicle moving 60 px/frame.
+// ---------------------------------------------------------------------------
+#define HDR15_BOX_X0 900.0f
+#define HDR15_BOX_Y0 520.0f
+#define HDR15_BOX_W 360.0f
+#define HDR15_BOX_H 260.0f
+#define HDR15_BOX_DX 60.0f
+#define HDR15_BOX_DY 12.0f
+#define HDR15_PAN_X 24.0f
+#define HDR15_PAN_Y -8.0f
+
+static inline float hdr15_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    t = fminf(1.0f, fmaxf(0.0f, t));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline uint16_t hdr15_f32_to_f16(float f) {
+    uint32_t x = 0;
+    memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t exp = (x >> 23) & 0xFFu;
+    const uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    int32_t e = (int32_t)exp - 127 + 15;
+    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        uint32_t m = (mant | 0x800000u) >> (uint32_t)(1 - e);
+        uint32_t m16 = (m + 0x1000u) >> 13;
+        return (uint16_t)(sign | m16);
+    }
+    uint32_t m16 = (mant + 0x1000u) >> 13;
+    if (m16 >= 0x400u) {
+        m16 = 0;
+        e++;
+        if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)e << 10) | m16);
+}
+
+static inline float hdr15_f16_to_f32(uint16_t h) {
+    const uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 127u - 14u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1;
+                e--;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (e << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static void render_hdr15_scene(
+    uint16_t *rgba16,
+    float *depth,
+    float *mv_rg,
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    const float box_x0 = HDR15_BOX_X0 + t * HDR15_BOX_DX;
+    const float box_y0 = HDR15_BOX_Y0 + t * HDR15_BOX_DY;
+    for (uint32_t y = 0; y < h; ++y) {
+        const float fy = (float)y;
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t idx = (size_t)y * w + x;
+            const float fx = (float)x;
+            const bool in_box = (fx >= box_x0 && fx < box_x0 + HDR15_BOX_W &&
+                                 fy >= box_y0 && fy < box_y0 + HDR15_BOX_H);
+            float r, g, b, d, mvx, mvy;
+            if (in_box) {
+                const float lx = (fx - box_x0) / HDR15_BOX_W;
+                const float ly = (fy - box_y0) / HDR15_BOX_H;
+                r = 0.52f + 0.16f * sinf(lx * 16.0f + ly * 7.0f);
+                g = 0.46f + 0.14f * cosf(ly * 13.0f + lx * 5.0f);
+                b = 0.34f + 0.12f * sinf((lx + ly) * 11.0f);
+                const bool lamp = (((lx > 0.05f && lx < 0.18f) ||
+                                    (lx > 0.82f && lx < 0.95f)) &&
+                                   ly > 0.30f && ly < 0.68f);
+                const bool roof_glint = (lx > 0.28f && lx < 0.72f &&
+                                         ly > 0.10f && ly < 0.18f);
+                if (lamp || roof_glint) {
+                    r = 4.0f;
+                    g = 3.6f;
+                    b = 2.8f;
+                }
+                d = 0.88f;
+                mvx = -HDR15_BOX_DX / (float)w;
+                mvy = -HDR15_BOX_DY / (float)h;
+            } else {
+                const float bx = fx - t * HDR15_PAN_X;
+                const float by = fy - t * HDR15_PAN_Y;
+                const float wave = 0.5f + 0.5f * sinf(bx * 0.028f) * cosf(by * 0.031f);
+                r = 0.18f + 0.22f * wave;
+                g = 0.20f + 0.24f * (0.5f + 0.5f * sinf(by * 0.017f));
+                b = 0.22f + 0.25f * wave;
+                // Bright HDR headlight / specular bands carried by the road.
+                const float d1 = fabsf(by - 0.10f * bx - 310.0f);
+                const float d2 = fabsf(by + 0.06f * bx - 1060.0f);
+                const float band = fminf(d1, d2);
+                const float a = 1.0f - hdr15_smoothstep(26.0f, 48.0f, band);
+                if (a > 0.0f) {
+                    r = r + (4.0f - r) * a;
+                    g = g + (3.6f - g) * a;
+                    b = b + (2.8f - b) * a;
+                }
+                d = 0.15f;
+                mvx = -HDR15_PAN_X / (float)w;
+                mvy = -HDR15_PAN_Y / (float)h;
+            }
+            rgba16[idx * 4 + 0] = hdr15_f32_to_f16(r);
+            rgba16[idx * 4 + 1] = hdr15_f32_to_f16(g);
+            rgba16[idx * 4 + 2] = hdr15_f32_to_f16(b);
+            rgba16[idx * 4 + 3] = hdr15_f32_to_f16(1.0f);
+            if (depth) depth[idx] = d;
+            if (mv_rg) {
+                mv_rg[idx * 2 + 0] = mvx;
+                mv_rg[idx * 2 + 1] = mvy;
+            }
+        }
+    }
+}
+
+static double compute_hdr15_tonemap_psnr(
+    const uint16_t *out,
+    const uint16_t *gt,
+    uint32_t w,
+    uint32_t h,
+    uint32_t margin,
+    double *out_peak_linear,
+    uint64_t *out_bright_px
+) {
+    double mse = 0.0;
+    size_t count = 0;
+    double peak = 0.0;
+    uint64_t bright = 0;
+    for (uint32_t y = margin; y < h - margin; ++y) {
+        for (uint32_t x = margin; x < w - margin; ++x) {
+            const size_t idx = ((size_t)y * w + x) * 4;
+            double a[3], b[3];
+            for (int c = 0; c < 3; ++c) {
+                a[c] = (double)hdr15_f16_to_f32(out[idx + (size_t)c]);
+                b[c] = (double)hdr15_f16_to_f32(gt[idx + (size_t)c]);
+            }
+            const double px = fmax(a[0], fmax(a[1], a[2]));
+            if (px > peak) peak = px;
+            if (px > 3.5) bright++;
+            for (int c = 0; c < 3; ++c) {
+                const double va = 255.0 * a[c] / (1.0 + fmax(a[c], 0.0));
+                const double vb = 255.0 * b[c] / (1.0 + fmax(b[c], 0.0));
+                const double d = va - vb;
+                mse += d * d;
+                count++;
+            }
+        }
+    }
+    if (out_peak_linear) *out_peak_linear = peak;
+    if (out_bright_px) *out_bright_px = bright;
+    if (count == 0) return 0.0;
+    mse /= (double)count;
+    if (mse < 1e-9) return 99.0;
+    return 10.0 * log10((255.0 * 255.0) / mse);
+}
+
 static double mean_luma_rect(
     const uint8_t *img,
     uint32_t w,
@@ -3123,6 +3308,139 @@ int main(void) {
                    (smooth_psnr_sum - hard_psnr_sum) / 3.0,
                    w_est[0], w_est[1], w_est[2], "yes");
             metal_mfg_destroy(msctx);
+        }
+
+        // ---- v1.5 Test 15: 2560x1440 RGBA16Float HDR interpolation gate ----
+        {
+            const uint32_t HW = 2560, HH = 1440;
+            const size_t hpix = (size_t)HW * (size_t)HH;
+            uint16_t *h_prev = malloc(hpix * 4 * sizeof(uint16_t));
+            uint16_t *h_curr = malloc(hpix * 4 * sizeof(uint16_t));
+            uint16_t *h_gt = malloc(hpix * 4 * sizeof(uint16_t));
+            uint16_t *h_out = malloc(hpix * 4 * sizeof(uint16_t));
+            float *h_depth = malloc(hpix * sizeof(float));
+            float *h_mv = malloc(hpix * 2 * sizeof(float));
+            if (!h_prev || !h_curr || !h_gt || !h_out || !h_depth || !h_mv) {
+                fprintf(stderr, "FAIL: HDR test allocation failed\n");
+                return 111;
+            }
+            render_hdr15_scene(h_prev, NULL, NULL, HW, HH, 0.0f);
+            render_hdr15_scene(h_curr, h_depth, h_mv, HW, HH, 1.0f);
+
+            MTLTextureDescriptor *hdr_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                   width:HW height:HH mipmapped:NO];
+            hdr_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            hdr_desc.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *hdr_depth_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                   width:HW height:HH mipmapped:NO];
+            hdr_depth_desc.usage = MTLTextureUsageShaderRead;
+            hdr_depth_desc.storageMode = MTLStorageModeShared;
+            MTLTextureDescriptor *hdr_mv_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:HW height:HH mipmapped:NO];
+            hdr_mv_desc.usage = MTLTextureUsageShaderRead;
+            hdr_mv_desc.storageMode = MTLStorageModeShared;
+
+            id<MTLTexture> h_tex_prev = [device newTextureWithDescriptor:hdr_desc];
+            id<MTLTexture> h_tex_curr = [device newTextureWithDescriptor:hdr_desc];
+            id<MTLTexture> h_tex_depth = [device newTextureWithDescriptor:hdr_depth_desc];
+            id<MTLTexture> h_tex_mv = [device newTextureWithDescriptor:hdr_mv_desc];
+            MTLRegion hregion = MTLRegionMake2D(0, 0, HW, HH);
+            [h_tex_prev replaceRegion:hregion mipmapLevel:0 withBytes:h_prev bytesPerRow:HW * 4 * sizeof(uint16_t)];
+            [h_tex_curr replaceRegion:hregion mipmapLevel:0 withBytes:h_curr bytesPerRow:HW * 4 * sizeof(uint16_t)];
+            [h_tex_depth replaceRegion:hregion mipmapLevel:0 withBytes:h_depth bytesPerRow:HW * sizeof(float)];
+            [h_tex_mv replaceRegion:hregion mipmapLevel:0 withBytes:h_mv bytesPerRow:HW * 2 * sizeof(float)];
+
+            MetalMfgFrameInputs h_inputs = {
+                .color_prev = (__bridge void *)h_tex_prev,
+                .color_curr = (__bridge void *)h_tex_curr,
+                .depth_curr = (__bridge void *)h_tex_depth,
+                .motion_vectors = (__bridge void *)h_tex_mv,
+            };
+            MetalMfgConfig h_cfg = {
+                .width = HW,
+                .height = HH,
+                .multiplier = 4,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+                .mode = METAL_MFG_MODE_INTERPOLATE,
+            };
+            MetalMfgContext *h_ctx = metal_mfg_create((__bridge void *)device, &h_cfg);
+            if (!h_ctx) {
+                fprintf(stderr, "FAIL: HDR test context create failed\n");
+                return 112;
+            }
+            id<MTLTexture> h_outs[3];
+            void *h_out_ptrs[3];
+            for (uint32_t i = 0; i < 3; ++i) {
+                h_outs[i] = [device newTextureWithDescriptor:hdr_desc];
+                h_out_ptrs[i] = (__bridge void *)h_outs[i];
+            }
+            // Warmup then measure the exact 2560x1440 RGBA16Float x4 GPU burst.
+            id<MTLCommandBuffer> hwcb = [queue commandBuffer];
+            if (!metal_mfg_encode_burst(h_ctx, (__bridge void *)hwcb, &h_inputs, h_out_ptrs, 3)) {
+                fprintf(stderr, "FAIL: HDR test burst encode failed\n");
+                return 113;
+            }
+            [hwcb commit];
+            [hwcb waitUntilCompleted];
+            double hdr_burst_ms = 1e9;
+            for (int rep = 0; rep < 5; ++rep) {
+                id<MTLCommandBuffer> hcb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(h_ctx, (__bridge void *)hcb, &h_inputs, h_out_ptrs, 3)) {
+                    fprintf(stderr, "FAIL: HDR test timed burst encode failed\n");
+                    return 114;
+                }
+                [hcb commit];
+                [hcb waitUntilCompleted];
+                double ms = (hcb.GPUEndTime - hcb.GPUStartTime) * 1000.0;
+                if (ms > 0.0 && ms < hdr_burst_ms) hdr_burst_ms = ms;
+            }
+
+            double min_tm_psnr = 999.0;
+            double min_peak = 999.0;
+            uint64_t min_bright = UINT64_MAX;
+            for (uint32_t i = 0; i < 3; ++i) {
+                const float t = (float)(i + 1u) / 4.0f;
+                render_hdr15_scene(h_gt, NULL, NULL, HW, HH, t);
+                [h_outs[i] getBytes:h_out bytesPerRow:HW * 4 * sizeof(uint16_t) fromRegion:hregion mipmapLevel:0];
+                double peak = 0.0;
+                uint64_t bright = 0;
+                double psnr = compute_hdr15_tonemap_psnr(h_out, h_gt, HW, HH, 48u, &peak, &bright);
+                if (psnr < min_tm_psnr) min_tm_psnr = psnr;
+                if (peak < min_peak) min_peak = peak;
+                if (bright < min_bright) min_bright = bright;
+                printf("  v1.5 Test 15 HDR 2560x1440 RGBA16Float x4 INTERP t=%.2f: tone_map_PSNR=%.2f dB | peak=%.3f linear | bright_px(>3.5)=%llu\n",
+                       (double)t, psnr, peak, (unsigned long long)bright);
+                if (psnr < 42.0) {
+                    fprintf(stderr, "FAIL: HDR tone-mapped PSNR %.2f dB < 42.0 dB at t=%.2f\n",
+                            psnr, (double)t);
+                    return 115;
+                }
+                if (peak < 3.8) {
+                    fprintf(stderr, "FAIL: HDR highlights clamped/lost (peak %.3f < 3.8 linear) at t=%.2f\n",
+                            peak, (double)t);
+                    return 116;
+                }
+                if (bright == 0) {
+                    fprintf(stderr, "FAIL: HDR bright peaks (>3.5 linear) missing at t=%.2f\n",
+                            (double)t);
+                    return 117;
+                }
+            }
+            printf("  v1.5 Test 15 HDR 2560x1440 RGBA16Float x4 INTERP summary: burst_gpu=%.3f ms | min_tone_map_PSNR=%.2f dB | min_peak=%.3f linear | min_bright_px(>3.5)=%llu | zero [0,1] clamping\n",
+                   hdr_burst_ms, min_tm_psnr, min_peak, (unsigned long long)min_bright);
+            metal_mfg_destroy(h_ctx);
+            free(h_prev);
+            free(h_curr);
+            free(h_gt);
+            free(h_out);
+            free(h_depth);
+            free(h_mv);
         }
 
         free(prev_cpu);

@@ -1,6 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// v1.5: compile-time burst specialization. FC_BURST_COUNT == 0 selects the
+// dynamic fallback (p.out_count / p.has_depth / p.has_depth_prev); 1..9 fixes
+// the output count per pipeline so dead output writes and splat slices vanish.
+constant uint FC_BURST_COUNT [[function_constant(0)]];
+constant bool FC_HAS_DEPTH [[function_constant(1)]];
+constant bool FC_HAS_DEPTH_PREV [[function_constant(2)]];
+
 struct MfgParams {
     uint width;
     uint height;
@@ -166,6 +173,26 @@ kernel void mfg_splat_mv_burst(
 
 static inline float mfg_luma(float3 c) {
     return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+
+// v1.5: HDR-safe photometric residual normalization. For SDR content
+// (all channels <= 1.0) this returns exactly 1.0f, so every SDR residual and
+// threshold remains bit-identical. For HDR highlights (> 1.0) the residual is
+// normalized by the peak linear brightness so sub-pixel filtering differences
+// on bright emitters stay photometrically proportional instead of falsely
+// crossing the hard-selection threshold.
+static inline float mfg_hdr_scale(float3 a, float3 b) {
+    const float peak = max(max(max(a.r, a.g), a.b),
+                           max(max(b.r, b.g), b.b));
+    if (peak > 1.0f) return 1.0f / peak;
+    return 1.0f;
+}
+
+static inline half mfg_hdr_scale_half(half3 a, half3 b) {
+    const half peak = max(max(max(a.r, a.g), a.b),
+                          max(max(b.r, b.g), b.b));
+    if (peak > half(1.0f)) return half(1.0f) / peak;
+    return half(1.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +926,7 @@ static inline MfgSplatResult mfg_lookup_splat_mv(
     texture2d<float, access::sample> mv_field,
     texture2d<float, access::sample> depth_tex,
     constant MfgParams &p,
+    bool has_depth,
     uint slice_idx,
     int2 sc,
     float2 px_size,
@@ -946,7 +974,7 @@ static inline MfgSplatResult mfg_lookup_splat_mv(
     // cannot win the acceptance test. Skip the mv_field sample entirely.
     if (residual <= lo * 0.5f) {
         const uint splat_key = packed >> 20u;
-        if (p.has_depth != 0u) {
+        if (has_depth) {
             if (splat_key <= back_key + 2u) return r;
         } else {
             const float mv_px_len = length(mv_cur * px_size);
@@ -1009,6 +1037,8 @@ static inline bool mfg_interpolate_pixel_fast(
     uint tile_moved,
     uint tile_max_key,
     constant MfgParams &p,
+    bool has_depth,
+    bool has_depth_prev,
     float2 uv,
     float4 mv_s0,
     float t,
@@ -1017,7 +1047,7 @@ static inline bool mfg_interpolate_pixel_fast(
     int2 splat_sc,
     thread float3 &out_rgb
 ) {
-    if (p.has_depth_prev != 0u) return false;
+    if (has_depth_prev) return false;
     const float div_thresh = p.mv_divergence_px;
     if (mv_s0.z != 0.0f || mv_s0.w * p.mv_gain > div_thresh) return false;
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -1044,13 +1074,14 @@ static inline bool mfg_interpolate_pixel_fast(
     const half4 c_prev = half4(color_prev.sample(lin, uv_prev));
     const half4 c_curr = half4(color_curr.sample(lin, uv_curr));
     const half3 diff = abs(c_prev.rgb - c_curr.rgb);
-    const half residual = dot(diff, half3(0.299f, 0.587f, 0.114f)) +
-                          half(0.5f) * max(max(diff.r, diff.g), diff.b);
+    const half hdr_scale = mfg_hdr_scale_half(c_prev.rgb, c_curr.rgb);
+    const half residual = (dot(diff, half3(0.299f, 0.587f, 0.114f)) +
+                           half(0.5f) * max(max(diff.r, diff.g), diff.b)) * hdr_scale;
     const half lo = half(p.ghosting_strictness);
     if (!(residual < lo)) return false;
     if (p.has_splat != 0u && p.splat_w > 0u && p.splat_h > 0u &&
         !(use_tile && tile_moved == 0u) &&
-        !(use_tile && p.has_depth != 0u && tile_max_key <= here_depth_key + 2u)) {
+        !(use_tile && has_depth && tile_max_key <= here_depth_key + 2u)) {
         const int2 nmin = int2(0);
         const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
         const uint slice_off = slice_idx * p.splat_slice_stride;
@@ -1071,7 +1102,7 @@ static inline bool mfg_interpolate_pixel_fast(
             bool skip = (src_x == uint(splat_sc.x) && src_y == uint(splat_sc.y));
             if (!skip && residual <= lo * half(0.5f)) {
                 const uint splat_key = packed >> 20u;
-                if (p.has_depth != 0u) {
+                if (has_depth) {
                     if (splat_key <= here_depth_key + 2u) skip = true;
                 } else {
                     const float mv_px_len = length(mv * float2(float(p.width), float(p.height)));
@@ -1106,6 +1137,8 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     int2 base_sc,
     uint tile_moved,
     constant MfgParams &p,
+    bool has_depth_arg,
+    bool has_depth_prev_arg,
     float2 inv_size,
     float2 uv,
     float4 mv_s0,
@@ -1117,7 +1150,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
     float2 mv0 = mv_s0.xy * p.mv_gain;
-    bool has_depth_ref = (p.has_depth != 0u);
+    bool has_depth_ref = has_depth_arg;
     bool rev_z_ref = (p.reversed_z != 0u);
     float t_full = (p.t_full > 0.0f) ? p.t_full : t;
     float mv0_len2 = dot(mv0, mv0);
@@ -1189,10 +1222,13 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     // ------------------------------------------------------------------
     // 2) Photometric consistency after bidirectional warp.
     //    residual in luma + 0.5 * max channel (captures chroma-only mismatches).
+    //    v1.5: normalized by peak brightness only above 1.0 linear so SDR is
+    //    bit-identical and HDR highlights stay photometrically proportional.
     // ------------------------------------------------------------------
+    const float hdr_scale = mfg_hdr_scale(c_prev.rgb, c_curr.rgb);
     float3 diff = abs(c_prev.rgb - c_curr.rgb);
-    float residual = dot(diff, float3(0.299f, 0.587f, 0.114f)) +
-                     0.5f * max(max(diff.r, diff.g), diff.b);
+    float residual = (dot(diff, float3(0.299f, 0.587f, 0.114f)) +
+                      0.5f * max(max(diff.r, diff.g), diff.b)) * hdr_scale;
 
     const float lo = p.ghosting_strictness; // consistent below lo
     const float hi = p.photometric_floor;   // unreliable above hi
@@ -1206,7 +1242,8 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
         const float2 px_size = float2(float(p.width), float(p.height));
         const MfgSplatResult spl = mfg_lookup_splat_mv(splat_buf, tile, use_tile,
                                                        base_sc, tile_moved, mv_field,
-                                                       depth_tex, p, slice_idx, splat_sc,
+                                                       depth_tex, p, has_depth_arg,
+                                                       slice_idx, splat_sc,
                                                        px_size, residual, lo,
                                                        mv, here_depth_key);
         if (spl.valid) {
@@ -1224,8 +1261,9 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
                     const float4 c_prev_f = color_prev.sample(lin, uv_prev_f);
                     const float4 c_curr_f = color_curr.sample(lin, uv_curr_f);
                     const float3 df = abs(c_prev_f.rgb - c_curr_f.rgb);
-                    const float err_f = dot(df, float3(0.299f, 0.587f, 0.114f)) +
-                                        0.5f * max(max(df.r, df.g), df.b);
+                    const float err_f = (dot(df, float3(0.299f, 0.587f, 0.114f)) +
+                                         0.5f * max(max(df.r, df.g), df.b)) *
+                                        mfg_hdr_scale(c_prev_f.rgb, c_curr_f.rgb);
                     const uint ssx = spl.packed & 0x3FFu;
                     const uint ssy = (spl.packed >> 10u) & 0x3FFu;
                     const float2 src_uv = (float2(float(ssx), float(ssy)) + 0.5f) /
@@ -1274,7 +1312,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
     // previous-depth occlusion test reduce exactly to the temporal blend. Skip
     // the disocclusion / shadow / gamut machinery and its ALU entirely.
     if (!oob_prev && !oob_curr && residual < lo &&
-        p.has_depth_prev == 0u && depth_edge == 0.0f &&
+        !has_depth_prev_arg && depth_edge == 0.0f &&
         mv_div_px <= div_thresh) {
         return mix(c_prev.rgb, c_curr.rgb, t);
     }
@@ -1300,7 +1338,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
         w_curr = 0.0f;
         result_rgb = c_prev.rgb;
     } else {
-        bool has_depth = p.has_depth != 0u;
+        bool has_depth = has_depth_arg;
         bool reversed_z = p.reversed_z != 0u;
 
         // Foreground/background disocclusion classification around the curr site.
@@ -1348,7 +1386,7 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
         // guess inside an ambiguous occlusion band: the true surface boundary sits at
         // prev + t * (curr - prev), so the closer frame is right for (1 - t) of it.
         float w_hard = (t < 0.5f) ? 0.0f : 1.0f;
-        bool has_depth_prev = (p.has_depth_prev != 0u) && has_depth;
+        bool has_depth_prev = has_depth_prev_arg && has_depth;
         if (has_depth_prev) {
             // Exact two-frame depth occlusion test with +/-2 px closest-depth rim
             // dilation when photometric residual is present: prevents 1-2 px TAA
@@ -1416,8 +1454,9 @@ static __attribute__((noinline)) float3 mfg_interpolate_pixel(
             float3 c_prev0 = color_prev.sample(lin, uv).rgb;
             float3 c_curr0 = color_curr.sample(lin, uv).rgb;
             float3 d0 = abs(c_prev0 - c_curr0);
-            float err0 = dot(d0, float3(0.299f, 0.587f, 0.114f)) +
-                         0.5f * max(max(d0.r, d0.g), d0.b);
+            float err0 = (dot(d0, float3(0.299f, 0.587f, 0.114f)) +
+                          0.5f * max(max(d0.r, d0.g), d0.b)) *
+                         mfg_hdr_scale(c_prev0, c_curr0);
             float shadow_w = smoothstep(0.55f * residual, 0.20f * residual, err0) *
                              smoothstep(lo, hi, residual) *
                              (1.0f - saturate(depth_edge * 6.0f));
@@ -1533,6 +1572,22 @@ static inline void mfg_write_outputs9(
     }
 }
 
+// v1.5: compile-time output write used inside #pragma-unrolled fixed-count
+// burst loops (FC_BURST_COUNT is a function constant), so the index folds and
+// each iteration emits a single direct outK.write instead of a dynamic switch.
+#define MFG_WRITE_OUTPUT_INDEX(index, value, coord) do { \
+    const uint mfg_out_idx_ = (index); \
+    if (mfg_out_idx_ == 0u) out0.write((value), (coord)); \
+    else if (mfg_out_idx_ == 1u) out1.write((value), (coord)); \
+    else if (mfg_out_idx_ == 2u) out2.write((value), (coord)); \
+    else if (mfg_out_idx_ == 3u) out3.write((value), (coord)); \
+    else if (mfg_out_idx_ == 4u) out4.write((value), (coord)); \
+    else if (mfg_out_idx_ == 5u) out5.write((value), (coord)); \
+    else if (mfg_out_idx_ == 6u) out6.write((value), (coord)); \
+    else if (mfg_out_idx_ == 7u) out7.write((value), (coord)); \
+    else out8.write((value), (coord)); \
+} while (0)
+
 kernel void mfg_interpolate_frame(
     texture2d<float, access::sample> color_prev [[texture(0)]],
     texture2d<float, access::sample> color_curr [[texture(1)]],
@@ -1605,8 +1660,10 @@ kernel void mfg_interpolate_frame(
 
     // Motion vector convention: mv points from curr pixel -> prev pixel (uv_prev = uv_curr + mv).
     float4 mv_s0 = mv_read.read(gid);
-    const float d_here = (p.has_depth != 0u) ? depth_tex.sample(nea, uv).x : 0.0f;
-    const uint here_depth_key = (p.has_depth != 0u) ? mfg_depth_key(d_here, p.reversed_z) : 0u;
+    const bool has_depth = (p.has_depth != 0u);
+    const bool has_depth_prev = (p.has_depth_prev != 0u);
+    const float d_here = has_depth ? depth_tex.sample(nea, uv).x : 0.0f;
+    const uint here_depth_key = has_depth ? mfg_depth_key(d_here, p.reversed_z) : 0u;
     const uint moved_flag = use_tile ? tg_moved[0] : 0u;
     const uint max_key_flag = use_tile ? tg_max_key[0] : 0u;
     const int2 splat_sc = (p.has_splat != 0u && p.splat_w > 0u && p.splat_h > 0u)
@@ -1617,12 +1674,13 @@ kernel void mfg_interpolate_frame(
     if (!mfg_interpolate_pixel_fast(color_prev, color_curr, mv_field, mv_read, splat_buf,
                                     &tg_splat[0], use_tile, base_sc, moved_flag,
                                     max_key_flag,
-                                    p, uv, mv_s0, p.t, 0u, here_depth_key,
+                                    p, has_depth, has_depth_prev,
+                                    uv, mv_s0, p.t, 0u, here_depth_key,
                                     splat_sc, result_rgb)) {
         result_rgb = mfg_interpolate_pixel(color_prev, color_curr, mv_field,
                                            depth_tex, depth_prev_tex, splat_buf,
                                            &tg_splat[0], use_tile, base_sc,
-                                           moved_flag, p,
+                                           moved_flag, p, has_depth, has_depth_prev,
                                            inv_size, uv, mv_s0, p.t, 0u,
                                            here_depth_key, splat_sc);
     }
@@ -1658,7 +1716,14 @@ kernel void mfg_interpolate_burst(
     threadgroup uint tg_moved[9];
     threadgroup uint tg_max_key[9];
     const uint ti = lid.y * 16u + lid.x;
-    const bool use_tile = (p.has_splat != 0u && p.out_count > 0u &&
+    const uint out_n = (FC_BURST_COUNT > 0u) ? FC_BURST_COUNT : p.out_count;
+    const bool has_depth = (FC_BURST_COUNT > 0u) ? FC_HAS_DEPTH : (p.has_depth != 0u);
+    // Specialized true bypasses the fast path at compile time; for the common
+    // single-depth (no depth_prev) case the runtime field keeps the fast-path
+    // control-flow boundary that the Metal register allocator schedules best.
+    const bool has_depth_prev = (FC_BURST_COUNT > 0u && FC_HAS_DEPTH_PREV)
+        ? true : (p.has_depth_prev != 0u);
+    const bool use_tile = (p.has_splat != 0u && out_n > 0u &&
                            p.splat_w * 4u == p.width && p.splat_h * 4u == p.height);
     int2 base_sc = int2(0);
     if (use_tile) {
@@ -1668,7 +1733,7 @@ kernel void mfg_interpolate_burst(
         // handles slice 8 when out_count == 9), eliminating the serial 36-cell loop.
         const uint simd_group = ti >> 5u;
         const uint lane = ti & 31u;
-        for (uint u = simd_group; u < p.out_count; u += 8u) {
+        for (uint u = simd_group; u < out_n; u += 8u) {
             uint moved = 0u;
             uint max_key = 0u;
             for (uint rep = 0u; rep < 2u; ++rep) {
@@ -1707,38 +1772,71 @@ kernel void mfg_interpolate_burst(
 
     if (cut_state->is_cut != 0u) {
         float4 cur = float4(color_curr.sample(nea, uv).rgb, 1.0f);
-        for (uint u = 0u; u < p.out_count; ++u) {
-            mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
-                               u, cur, gid);
+        if (FC_BURST_COUNT > 0u) {
+#pragma unroll
+            for (uint u = 0u; u < FC_BURST_COUNT; ++u) {
+                MFG_WRITE_OUTPUT_INDEX(u, cur, gid);
+            }
+        } else {
+            for (uint u = 0u; u < p.out_count; ++u) {
+                mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
+                                   u, cur, gid);
+            }
         }
         return;
     }
 
     float4 mv_s0 = mv_read.read(gid);
-    const float d_here = (p.has_depth != 0u) ? depth_tex.sample(nea, uv).x : 0.0f;
-    const uint here_depth_key = (p.has_depth != 0u) ? mfg_depth_key(d_here, p.reversed_z) : 0u;
+    const float d_here = has_depth ? depth_tex.sample(nea, uv).x : 0.0f;
+    const uint here_depth_key = has_depth ? mfg_depth_key(d_here, p.reversed_z) : 0u;
     const int2 splat_sc = (p.has_splat != 0u && p.splat_w > 0u && p.splat_h > 0u)
         ? clamp(int2(floor(uv * float2(float(p.splat_w), float(p.splat_h)))),
                 int2(0), int2(int(p.splat_w) - 1, int(p.splat_h) - 1))
         : int2(0);
-    for (uint u = 0u; u < p.out_count; ++u) {
-        const uint moved_flag = use_tile ? tg_moved[u] : 0u;
-        const uint max_key_flag = use_tile ? tg_max_key[u] : 0u;
-        float3 rgb;
-        if (!mfg_interpolate_pixel_fast(color_prev, color_curr, mv_field, mv_read, splat_buf,
-                                        &tg_splat[u][0], use_tile, base_sc, moved_flag,
-                                        max_key_flag,
-                                        p, uv, mv_s0, p.out_t[u], u, here_depth_key,
-                                        splat_sc, rgb)) {
-            rgb = mfg_interpolate_pixel(color_prev, color_curr, mv_field,
-                                        depth_tex, depth_prev_tex, splat_buf,
-                                        &tg_splat[u][0], use_tile, base_sc,
-                                        moved_flag, p,
-                                        inv_size, uv, mv_s0, p.out_t[u], u,
-                                        here_depth_key, splat_sc);
+    if (FC_BURST_COUNT > 0u) {
+#pragma unroll
+        for (uint u = 0u; u < FC_BURST_COUNT; ++u) {
+            const uint moved_flag = use_tile ? tg_moved[u] : 0u;
+            const uint max_key_flag = use_tile ? tg_max_key[u] : 0u;
+            float3 rgb;
+            if (!mfg_interpolate_pixel_fast(color_prev, color_curr, mv_field, mv_read,
+                                            splat_buf, &tg_splat[u][0], use_tile,
+                                            base_sc, moved_flag, max_key_flag,
+                                            p, has_depth, has_depth_prev, uv, mv_s0,
+                                            p.out_t[u], u, here_depth_key,
+                                            splat_sc, rgb)) {
+                rgb = mfg_interpolate_pixel(color_prev, color_curr, mv_field,
+                                            depth_tex, depth_prev_tex, splat_buf,
+                                            &tg_splat[u][0], use_tile, base_sc,
+                                            moved_flag, p,
+                                            has_depth, has_depth_prev,
+                                            inv_size, uv, mv_s0, p.out_t[u], u,
+                                            here_depth_key, splat_sc);
+            }
+            MFG_WRITE_OUTPUT_INDEX(u, float4(rgb, 1.0f), gid);
         }
-        mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
-                           u, float4(rgb, 1.0f), gid);
+    } else {
+        for (uint u = 0u; u < p.out_count; ++u) {
+            const uint moved_flag = use_tile ? tg_moved[u] : 0u;
+            const uint max_key_flag = use_tile ? tg_max_key[u] : 0u;
+            float3 rgb;
+            if (!mfg_interpolate_pixel_fast(color_prev, color_curr, mv_field, mv_read,
+                                            splat_buf, &tg_splat[u][0], use_tile,
+                                            base_sc, moved_flag, max_key_flag,
+                                            p, has_depth, has_depth_prev, uv, mv_s0,
+                                            p.out_t[u], u, here_depth_key,
+                                            splat_sc, rgb)) {
+                rgb = mfg_interpolate_pixel(color_prev, color_curr, mv_field,
+                                            depth_tex, depth_prev_tex, splat_buf,
+                                            &tg_splat[u][0], use_tile, base_sc,
+                                            moved_flag, p,
+                                            has_depth, has_depth_prev,
+                                            inv_size, uv, mv_s0, p.out_t[u], u,
+                                            here_depth_key, splat_sc);
+            }
+            mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
+                               u, float4(rgb, 1.0f), gid);
+        }
     }
 }
 
@@ -1776,6 +1874,7 @@ static inline bool mfg_extrapolate_pixel_fast(
     float d_here,
     bool has_depth,
     bool reversed_z,
+    bool has_depth_prev,
     bool accel_active,
     float alpha,
     uint slice_idx,
@@ -1783,7 +1882,7 @@ static inline bool mfg_extrapolate_pixel_fast(
     int2 splat_sc,
     thread float3 &out_rgb
 ) {
-    if (p.has_depth_prev != 0u) return false;
+    if (has_depth_prev) return false;
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     const float2 mv0 = mv_s0.xy * p.mv_gain;
     float4 mv_s1 = mv_s0;
@@ -1877,6 +1976,7 @@ static __attribute__((noinline)) float3 mfg_extrapolate_pixel(
     float d_here,
     bool has_depth,
     bool reversed_z,
+    bool has_depth_prev,
     bool accel_active,
     float alpha,
     uint slice_idx,
@@ -1934,7 +2034,8 @@ static __attribute__((noinline)) float3 mfg_extrapolate_pixel(
         const float2 px_size = float2(float(p.width), float(p.height));
         const MfgSplatResult spl = mfg_lookup_splat_mv(splat_buf, tile, use_tile,
                                                        base_sc, tile_moved, mv_field,
-                                                       depth_tex, p, slice_idx, splat_sc,
+                                                       depth_tex, p, has_depth,
+                                                       slice_idx, splat_sc,
                                                        px_size, 0.0f, 1.0f,
                                                        mv, d_here_key);
         if (spl.valid) {
@@ -2161,7 +2262,7 @@ static __attribute__((noinline)) float3 mfg_extrapolate_pixel(
                 rgb = mix(rgb, bg_tap_color, 0.25f);
             }
         } else {
-            if (p.has_depth_prev != 0u && has_depth) {
+            if (has_depth_prev && has_depth) {
                 // Subtle temporal-consistency check against color_prev to clamp single-texel
                 // specular / silhouette spikes without introducing lag or ghosting.
                 const float2 uv_prev_chk = uv_src + mv;
@@ -2174,7 +2275,8 @@ static __attribute__((noinline)) float3 mfg_extrapolate_pixel(
                     if (consistent_depth) {
                         const float3 c_prev = color_prev.sample(lin, uv_prev_chk).rgb;
                         const float3 dcol = abs(rgb - c_prev);
-                        const float res = dot(dcol, float3(0.299f, 0.587f, 0.114f));
+                        const float res = (dot(dcol, float3(0.299f, 0.587f, 0.114f))) *
+                                          mfg_hdr_scale(rgb, c_prev);
                         // Tiny 12% temporal stabilization only on low-residual matching surfaces.
                         const float stab = 0.12f * (1.0f - smoothstep(0.02f, 0.08f, res));
                         rgb = mix(rgb, c_prev, stab);
@@ -2263,6 +2365,7 @@ kernel void mfg_extrapolate_frame(
     const float2 uv = (float2(gid) + 0.5f) * inv_size;
     const bool has_depth = (p.has_depth != 0u);
     const bool reversed_z = (p.reversed_z != 0u);
+    const bool has_depth_prev = (p.has_depth_prev != 0u);
 
     // v0.9 scene-cut guard: output crisp current frame with zero smear.
     if (cut_state->is_cut != 0u) {
@@ -2284,14 +2387,14 @@ kernel void mfg_extrapolate_frame(
     if (!mfg_extrapolate_pixel_fast(color_curr, mv_field, mv_read, splat_buf, &tg_splat[0],
                                     use_tile, base_sc, moved_flag, max_key_flag,
                                     p, inv_size, uv, mv_s0, d_here, has_depth,
-                                    reversed_z, accel_active, p.t, 0u, d_here_key,
-                                    splat_sc, rgb)) {
+                                    reversed_z, has_depth_prev, accel_active, p.t, 0u,
+                                    d_here_key, splat_sc, rgb)) {
         rgb = mfg_extrapolate_pixel(color_prev, color_curr, mv_field,
                                     depth_tex, depth_prev_tex, mv_field_prev,
                                     splat_buf, &tg_splat[0], use_tile, base_sc,
                                     moved_flag, p, inv_size, uv, mv_s0, d_here,
-                                    has_depth, reversed_z, accel_active, p.t, 0u,
-                                    d_here_key, splat_sc);
+                                    has_depth, reversed_z, has_depth_prev,
+                                    accel_active, p.t, 0u, d_here_key, splat_sc);
     }
     out_color.write(float4(rgb, 1.0f), gid);
 }
@@ -2327,7 +2430,11 @@ kernel void mfg_extrapolate_burst(
     threadgroup uint tg_moved[9];
     threadgroup uint tg_max_key[9];
     const uint ti = lid.y * 16u + lid.x;
-    const bool use_tile = (p.has_splat != 0u && p.out_count > 0u &&
+    const uint out_n = (FC_BURST_COUNT > 0u) ? FC_BURST_COUNT : p.out_count;
+    const bool has_depth = (FC_BURST_COUNT > 0u) ? FC_HAS_DEPTH : (p.has_depth != 0u);
+    const bool has_depth_prev = (FC_BURST_COUNT > 0u) ? FC_HAS_DEPTH_PREV
+                                                     : (p.has_depth_prev != 0u);
+    const bool use_tile = (p.has_splat != 0u && out_n > 0u &&
                            p.splat_w * 4u == p.width && p.splat_h * 4u == p.height);
     int2 base_sc = int2(0);
     if (use_tile) {
@@ -2335,7 +2442,7 @@ kernel void mfg_extrapolate_burst(
         const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
         const uint simd_group = ti >> 5u;
         const uint lane = ti & 31u;
-        for (uint u = simd_group; u < p.out_count; u += 8u) {
+        for (uint u = simd_group; u < out_n; u += 8u) {
             uint moved = 0u;
             uint max_key = 0u;
             for (uint rep = 0u; rep < 2u; ++rep) {
@@ -2372,14 +2479,20 @@ kernel void mfg_extrapolate_burst(
 
     const float2 inv_size = float2(p.inv_width, p.inv_height);
     const float2 uv = (float2(gid) + 0.5f) * inv_size;
-    const bool has_depth = (p.has_depth != 0u);
     const bool reversed_z = (p.reversed_z != 0u);
 
     if (cut_state->is_cut != 0u) {
         float4 cur = float4(color_curr.sample(nea, uv).rgb, 1.0f);
-        for (uint u = 0u; u < p.out_count; ++u) {
-            mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
-                               u, cur, gid);
+        if (FC_BURST_COUNT > 0u) {
+#pragma unroll
+            for (uint u = 0u; u < FC_BURST_COUNT; ++u) {
+                MFG_WRITE_OUTPUT_INDEX(u, cur, gid);
+            }
+        } else {
+            for (uint u = 0u; u < p.out_count; ++u) {
+                mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
+                                   u, cur, gid);
+            }
         }
         return;
     }
@@ -2392,25 +2505,49 @@ kernel void mfg_extrapolate_burst(
         ? clamp(int2(floor(uv * float2(float(p.splat_w), float(p.splat_h)))),
                 int2(0), int2(int(p.splat_w) - 1, int(p.splat_h) - 1))
         : int2(0);
-    for (uint u = 0u; u < p.out_count; ++u) {
-        const uint moved_flag = use_tile ? tg_moved[u] : 0u;
-        const uint max_key_flag = use_tile ? tg_max_key[u] : 0u;
-        float3 rgb;
-        if (!mfg_extrapolate_pixel_fast(color_curr, mv_field, mv_read, splat_buf,
-                                        &tg_splat[u][0], use_tile, base_sc,
-                                        moved_flag, max_key_flag, p, inv_size, uv,
-                                        mv_s0, d_here, has_depth, reversed_z,
-                                        accel_active, p.out_t[u], u, d_here_key,
-                                        splat_sc, rgb)) {
-            rgb = mfg_extrapolate_pixel(color_prev, color_curr, mv_field,
-                                        depth_tex, depth_prev_tex, mv_field_prev,
-                                        splat_buf, &tg_splat[u][0], use_tile,
-                                        base_sc, moved_flag, p, inv_size, uv,
-                                        mv_s0, d_here, has_depth, reversed_z,
-                                        accel_active, p.out_t[u], u, d_here_key,
-                                        splat_sc);
+    if (FC_BURST_COUNT > 0u) {
+#pragma unroll
+        for (uint u = 0u; u < FC_BURST_COUNT; ++u) {
+            const uint moved_flag = use_tile ? tg_moved[u] : 0u;
+            const uint max_key_flag = use_tile ? tg_max_key[u] : 0u;
+            float3 rgb;
+            if (!mfg_extrapolate_pixel_fast(color_curr, mv_field, mv_read, splat_buf,
+                                            &tg_splat[u][0], use_tile, base_sc,
+                                            moved_flag, max_key_flag, p, inv_size, uv,
+                                            mv_s0, d_here, has_depth, reversed_z,
+                                            has_depth_prev, accel_active, p.out_t[u],
+                                            u, d_here_key, splat_sc, rgb)) {
+                rgb = mfg_extrapolate_pixel(color_prev, color_curr, mv_field,
+                                            depth_tex, depth_prev_tex, mv_field_prev,
+                                            splat_buf, &tg_splat[u][0], use_tile,
+                                            base_sc, moved_flag, p, inv_size, uv,
+                                            mv_s0, d_here, has_depth, reversed_z,
+                                            has_depth_prev, accel_active, p.out_t[u],
+                                            u, d_here_key, splat_sc);
+            }
+            MFG_WRITE_OUTPUT_INDEX(u, float4(rgb, 1.0f), gid);
         }
-        mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
-                           u, float4(rgb, 1.0f), gid);
+    } else {
+        for (uint u = 0u; u < p.out_count; ++u) {
+            const uint moved_flag = use_tile ? tg_moved[u] : 0u;
+            const uint max_key_flag = use_tile ? tg_max_key[u] : 0u;
+            float3 rgb;
+            if (!mfg_extrapolate_pixel_fast(color_curr, mv_field, mv_read, splat_buf,
+                                            &tg_splat[u][0], use_tile, base_sc,
+                                            moved_flag, max_key_flag, p, inv_size, uv,
+                                            mv_s0, d_here, has_depth, reversed_z,
+                                            has_depth_prev, accel_active, p.out_t[u],
+                                            u, d_here_key, splat_sc, rgb)) {
+                rgb = mfg_extrapolate_pixel(color_prev, color_curr, mv_field,
+                                            depth_tex, depth_prev_tex, mv_field_prev,
+                                            splat_buf, &tg_splat[u][0], use_tile,
+                                            base_sc, moved_flag, p, inv_size, uv,
+                                            mv_s0, d_here, has_depth, reversed_z,
+                                            has_depth_prev, accel_active, p.out_t[u],
+                                            u, d_here_key, splat_sc);
+            }
+            mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
+                               u, float4(rgb, 1.0f), gid);
+        }
     }
 }
