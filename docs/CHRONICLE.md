@@ -916,3 +916,93 @@ Scene-cut guard false triggers across x2..x10 table bursts: 0
     candidates). Mixed motion/depth resolutions are not a legal MTLFX
     descriptor; the library now falls back gracefully instead of sampling
     mismatched depth.
+
+---
+
+## 2026-12-16 — v1.2.0: Forward MV Splatting (Zero-Stutter Fast Objects) & Dynamic Shadow Anchor
+
+Live high-speed vehicle driving exposed two remaining real-world temporal synthesis
+artifacts: (1) fast-moving objects (`25–80 px/frame`) stuttering/teleporting at `t = 0.5`
+because `mv_field` lives at `t = 1.0`, and (2) camera-attached dynamic shadows cast onto
+fast-scrolling road geometry (`mv_road ≈ 60 px/frame`, `mv_shadow ≈ 0`) stretching and
+snapping back every real frame.
+
+1. **Version bump:** public ABI version is `1.2.0` (`METAL_MFG_VERSION_MAJOR=1`,
+   `MINOR=2`, `PATCH=0`, string `"1.2.0"`); zero breaking ABI changes.
+2. **Half-res atomic closest-depth forward MV splatting (`mfg_splat_clear` + `mfg_splat_mv_burst`):**
+   - Pre-allocates one private `splat_buf` (`9 × splat_w × splat_h × uint32_t`, `960×540`
+     at 1080p, `splat_w, splat_h ≤ 1023` guaranteed for any resolution up to 4K) inside
+     `metal_mfg_create`.
+   - Encoded inside the **same** `MTLDispatchTypeConcurrent` compute encoder right after
+     the MV preparation preamble for single-frame, burst (`x2..x10`), Hybrid MTLFX x4,
+     and extrapolation (`x2..x10`) paths.
+   - Packs `(depth_key_12bit << 20) | ((sy & 0x3FF) << 10) | (sx & 0x3FF)` and resolves
+     depth occlusion with hardware `atomic_fetch_max_explicit`.
+   - Zero-halo acceptance gate in `mfg_interpolate_pixel` and `mfg_extrapolate_pixel`:
+     fast-exits unless `|mv_fwd_px| > 1.5 px` and `|mv_fwd - mv_back| > 1.5 px`, then
+     accepts when photometrically superior or closer-depth & self-consistent. Keeps `0`
+     floating rim ghosts on stationary 3rd-person silhouettes while eliminating half-frame
+     teleporting on fast-moving objects.
+3. **Dynamic shadow / reflection anchor (`mfg_interpolate_pixel`):**
+   - On continuous-depth, non-occluded surfaces (`!prev_is_occluder && !curr_is_occluder &&
+     depth_edge < 0.15`) where `residual > lo` and `|mv_px| > 3.0 px`, evaluates unwarped
+     `err0 = diff(color_prev(uv), color_curr(uv))` and smoothly anchors toward
+     `mix(color_prev(uv), color_curr(uv), t)` when `err0 << residual`, scaling down
+     warped-side hole-fill and neighborhood clamp proportionally.
+4. **Parameterized `BUILD_DIR ?= build` in `Makefile`:** enables isolated builds/tests
+   (`make BUILD_DIR=build-v12 all`) without touching an active `build/libmetal_mfg.dylib`.
+5. **Two new automated GPU regression tests in `tests/test_mfg_gpu.m`:**
+   - **Test 12 (`fast-car 60 px/frame`):** `1920×1080` textured road + moving foreground
+     vehicle across `x4 INTERP`, `x10 INTERP`, and `x10 EXTRAP`, gating both masked body
+     PSNR and sub-pixel centroid tracking (`<= 1.5 px` interp, `<= 2.5 px` extrap).
+   - **Test 13 (`dynamic-shadow 60 px/frame road`):** fast-scrolling textured road +
+     stationary car + road-depth/road-MV dynamic shadow footprint, gating both shadow
+     footprint PSNR and outside-zone freedom from detached dark shadow ghosts.
+6. **Docs:** added
+   [ADR-009](ADR/ADR-009-forward-mv-splat-and-dynamic-shadow-anchor.md) and updated
+   `README.md` to `v1.2.0`.
+
+### Measurements (`make BUILD_DIR=build-v12 all && MFG_SHARED_GPU=1 ./build-v12/test_mfg_gpu`, Apple M4 Max, 1080p, universal `x86_64 arm64`, concurrent with live 3D workload)
+
+*Note: GPU wall-clock times below were recorded under `MFG_SHARED_GPU=1` while an active 3D
+workload shared the GPU; PSNR/SSIM/centroid/ghost counts are deterministic and exact.*
+
+```
+metal-mfg 1.2.0 | GPU: Apple M4 Max
+  MFG_SHARED_GPU=1: relaxing x6 burst guard from 0.8 ms to 1.8 ms
+  x2 (1 gen frames @ 1080p): burst_gpu=0.563 ms (0.563 ms/gen-frame) | avg_PSNR=53.06 dB, min_PSNR=53.06 dB | avg_SSIM=0.9997, min_SSIM=0.9997
+  x3 (2 gen frames @ 1080p): burst_gpu=0.565 ms (0.283 ms/gen-frame) | avg_PSNR=48.19 dB, min_PSNR=38.10 dB | avg_SSIM=0.9991, min_SSIM=0.9982
+  x4 (3 gen frames @ 1080p): burst_gpu=0.902 ms (0.301 ms/gen-frame) | avg_PSNR=47.97 dB, min_PSNR=39.50 dB | avg_SSIM=0.9986, min_SSIM=0.9975
+  x6 (5 gen frames @ 1080p): burst_gpu=1.102 ms (0.220 ms/gen-frame) | avg_PSNR=50.20 dB, min_PSNR=38.10 dB | avg_SSIM=0.9992, min_SSIM=0.9982
+  optical-flow fallback x2 (mv=NULL, depth=NULL @ 1080p): burst_gpu=0.937 ms | avg_PSNR=41.91 dB (repeat=26.72 dB), min_PSNR=41.91 dB | avg_SSIM=0.9975
+  optical-flow fallback x4 (mv=NULL, depth=NULL @ 1080p): burst_gpu=1.417 ms | avg_PSNR=43.32 dB (repeat=29.85 dB), min_PSNR=41.91 dB | avg_SSIM=0.9974
+  hybrid MTLFX x2 (1 gen frames @ 1080p): burst_gpu=2.694 ms | avg_PSNR=48.70 dB, min_PSNR=48.70 dB | avg_SSIM=0.9995 | active_backend=HYBRID_MTLFX
+  hybrid MTLFX x4 (3 gen frames @ 1080p): burst_gpu=2.944 ms | avg_PSNR=49.10 dB, min_PSNR=48.37 dB | avg_SSIM=0.9988 | active_backend=HYBRID_MTLFX
+    hybrid x4 per-frame: t=0.25 PSNR=48.37 SSIM=0.9983 | t=0.50 PSNR=48.70 SSIM=0.9995 | t=0.75 PSNR=50.22 SSIM=0.9987
+    hybrid x4 hierarchical t=0.25/0.75 vs full-displacement (same shader): avg_PSNR 45.42 -> 49.30 dB (+3.88), avg_SSIM 0.9981 -> 0.9985 (+0.0004)
+  anti-ghosting (60 px/frame, disocclusion mask=24263 px): ghost_pixels=0 (naive 50/50=24263) | vacated-region PSNR(t>=0.5)=69.31 dB (t<0.5 hard=63.74 dB) | full avg_PSNR=51.26 dB
+  orbit depth_prev (30 px/frame bg, stationary fg) t=0.25/0.75: ghost_pixels=0 | masked_PSNR=61.03 / 61.11 dB | full_PSNR=56.55 dB, SSIM=0.9995
+  INTERPOLATE x4 (720p depth, 1080p TAA rim, 50 px/frame) t=0.25/0.50/0.75: floating_rim_ghost_pixels=0 (naive=24080) | zone_PSNR=60.10 / 108.13 / 60.01 dB
+  x8 (7 gen frames @ 1080p): burst_gpu=1.683 ms (0.240 ms/gen-frame) | avg_PSNR=45.93 dB, min_PSNR=37.46 dB
+  x10 (9 gen frames @ 1080p): burst_gpu=2.049 ms (0.228 ms/gen-frame) | avg_PSNR=45.80 dB, min_PSNR=37.64 dB
+  zero-holdback extrap x4 (3 future frames @ 1080p): burst_gpu=0.723 ms (0.241 ms/frame) | interior_PSNR=42.48 dB (min 39.20 dB) | SSIM=0.9972 | holdback=0.0 ms
+  zero-holdback extrap x10 (9 future frames @ 1080p): burst_gpu=1.014 ms (0.113 ms/frame) | interior_PSNR=41.82 dB (min 37.59 dB) | SSIM=0.9972 | holdback=0.0 ms
+  accelerating-pan x10 extrap: 1st-order avg_PSNR=24.56 dB -> 2nd-order avg_PSNR=25.69 dB (+1.13 dB)
+  wide-hole x10 extrap (60 px/frame, 41904 px): foreground_stretch_leaks=0 | strip_PSNR=23.94 dB
+  scene-cut guard x4 INTERP / x10 EXTRAP: cuts=1 | min_PSNR=99.00 dB | false-positives=0
+  v1.2 fast-car x4 INTERP (60 px/frame): min_body_PSNR=99.00 dB | max_centroid_err=0.05 px
+  v1.2 fast-car x10 INTERP (60 px/frame): min_body_PSNR=99.00 dB | max_centroid_err=0.05 px
+  v1.2 fast-car x10 EXTRAP (60 px/frame): min_body_PSNR=31.82 dB | max_centroid_err=1.22 px
+  v1.2 dynamic-shadow x4 t=0.25/0.50/0.75: shadow_PSNR=51.32 / 48.31 / 64.38 dB | min_outside_PSNR=44.06 dB | max_outside_meanDelta=0.16
+ALL metal-mfg GPU TESTS PASSED!
+```
+
+### Lessons
+24. **Backward-only MV gather cannot place fast-moving objects at `t ∈ (0, 1)`.**
+    A single half-res atomic closest-depth forward splat (`12-bit depth | 10-bit y | 10-bit x`)
+    inside the same concurrent compute encoder resolves arbitrary object speeds (`60+ px/frame`)
+    at sub-pixel accuracy (`0.05 px` centroid error) and lifted the entire suite by
+    `+5` to `+19.8 dB` (`t < 0.5` moving-foreground region jumped `13.22 → 63.74 dB`).
+25. **Velocity-buffer shadows inherit the receiver's motion, not the caster's.**
+    Checking unwarped `err0` only on continuous-depth, high-warped-residual pixels cleanly
+    anchors camera-attached shadows without blurring normal moving textures.

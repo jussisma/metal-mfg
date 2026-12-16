@@ -406,6 +406,284 @@ static void render_fast_pan_scene(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// v1.2 regression helpers: fast-moving car across a textured road and a
+// driving/stationary car with a dynamic road shadow.
+// ---------------------------------------------------------------------------
+#define CAR12_CENTER_X0 600.0f
+#define CAR12_DX 60.0f
+#define CAR12_W 240.0f
+#define CAR12_H 120.0f
+#define CAR12_Y0 460.0f
+
+static inline void render_car12_scene(
+    uint8_t *rgba,
+    float *depth,
+    float *mv_rg,
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    const float cx = CAR12_CENTER_X0 + t * CAR12_DX;
+    const float left = cx - CAR12_W * 0.5f;
+    const float top = CAR12_Y0;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t idx = (size_t)y * w + x;
+            const bool in_car = ((float)x >= left && (float)x < left + CAR12_W &&
+                                 (float)y >= top && (float)y < top + CAR12_H);
+            float r, g, b, d, mvx, mvy;
+            if (in_car) {
+                const float lx = ((float)x - left) / CAR12_W;
+                const float ly = ((float)y - top) / CAR12_H;
+                // Bright red/orange body with subtle panel shading.
+                r = 0.90f + 0.06f * sinf(lx * 14.0f + ly * 5.0f);
+                g = 0.18f + 0.08f * (0.5f + 0.5f * sinf(ly * 9.0f));
+                b = 0.04f + 0.03f * lx;
+                // Two symmetric white racing stripes.
+                bool stripe = ((lx >= 0.26f && lx < 0.31f) ||
+                               (lx >= 0.69f && lx < 0.74f));
+                if (stripe) {
+                    r = 0.94f; g = 0.94f; b = 0.93f;
+                }
+                // Front headlights (small warm lamps) near the right end.
+                bool lamp = (lx >= 0.88f && lx < 0.94f &&
+                             ((ly >= 0.20f && ly < 0.32f) ||
+                              (ly >= 0.68f && ly < 0.80f)));
+                if (lamp) {
+                    r = 0.98f; g = 0.88f; b = 0.45f;
+                }
+                // Dark side windows / wheel arches for internal detail.
+                bool window = (lx >= 0.38f && lx < 0.62f &&
+                               ly >= 0.18f && ly < 0.42f);
+                if (window) {
+                    r = 0.10f; g = 0.16f; b = 0.24f;
+                }
+                bool wheel = (((lx >= 0.14f && lx < 0.24f) ||
+                               (lx >= 0.76f && lx < 0.86f)) &&
+                              ly >= 0.72f && ly < 0.92f);
+                if (wheel) {
+                    r = 0.05f; g = 0.05f; b = 0.05f;
+                }
+                d = 0.85f; // reversed-Z: closer foreground car
+                mvx = -CAR12_DX / (float)w;
+                mvy = 0.0f;
+            } else {
+                // Static textured asphalt with subtle noise + dashed lane marking.
+                const float fx = (float)x;
+                const float fy = (float)y;
+                float base = 0.16f + 0.035f * sinf(fx * 0.083f + fy * 0.017f) *
+                                        cosf(fy * 0.061f) +
+                             0.020f * sinf((fx + fy) * 0.113f) +
+                             0.012f * cosf(fx * 0.191f - fy * 0.073f);
+                r = base * 0.96f;
+                g = base * 0.99f;
+                b = base * 1.04f;
+                // Dashed white lane marking.
+                if (fy >= 748.0f && fy < 758.0f) {
+                    float dm = fmodf(fx, 160.0f);
+                    if (dm < 0.0f) dm += 160.0f;
+                    if (dm < 84.0f) {
+                        r = 0.74f; g = 0.75f; b = 0.78f;
+                    }
+                }
+                d = 0.20f; // reversed-Z: far road
+                mvx = 0.0f;
+                mvy = 0.0f;
+            }
+            rgba[idx * 4 + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx * 4 + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx * 4 + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx * 4 + 3] = 255;
+            if (depth) depth[idx] = d;
+            if (mv_rg) {
+                mv_rg[idx * 2 + 0] = mvx;
+                mv_rg[idx * 2 + 1] = mvy;
+            }
+        }
+    }
+}
+
+// Driving road + stationary player car + stationary dynamic shadow cast onto
+// the scrolling road (shadow inherits the receiver road's MV, depth and color
+// darkening in both prev and curr, exactly like a real engine render).
+#define CAR13_SCROLL_DX 60.0f
+#define CAR13_SHADOW_X0 780u
+#define CAR13_SHADOW_X1 1140u
+#define CAR13_SHADOW_Y0 620u
+#define CAR13_SHADOW_Y1 700u
+
+static inline float car13_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    t = fminf(1.0f, fmaxf(0.0f, t));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline void car13_road_base(float sx, float y, float *out_r, float *out_g, float *out_b) {
+    float n = 0.170f + 0.020f * sinf(sx * 0.007f + y * 0.009f) +
+              0.012f * sinf(sx * 0.011f - y * 0.013f) +
+              0.007f * cosf(sx * 0.005f + y * 0.021f);
+    // Subtle asphalt grain.
+    n += 0.002f * sinf(sx * 0.047f + y * 0.083f);
+    float r = n * 0.96f;
+    float g = n * 0.99f;
+    float b = n * 1.04f;
+    // Smooth dashed lane marking scrolling with the road.
+    float ph = fmodf(sx, 180.0f);
+    if (ph < 0.0f) ph += 180.0f;
+    float dx = car13_smoothstep(0.0f, 4.0f, ph) *
+               (1.0f - car13_smoothstep(86.0f, 90.0f, ph));
+    float dy = car13_smoothstep(0.0f, 2.0f, y - 768.0f) *
+               (1.0f - car13_smoothstep(8.0f, 10.0f, y - 768.0f));
+    float lm = dx * dy * 0.55f;
+    r = r * (1.0f - lm) + 0.55f * lm;
+    g = g * (1.0f - lm) + 0.56f * lm;
+    b = b * (1.0f - lm) + 0.58f * lm;
+    *out_r = r; *out_g = g; *out_b = b;
+}
+
+static void render_car13_scene(
+    uint8_t *rgba,
+    float *depth,
+    float *mv_rg,
+    uint32_t w,
+    uint32_t h,
+    float t
+) {
+    const float scroll = t * CAR13_SCROLL_DX;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t idx = (size_t)y * w + x;
+            const bool in_car = (x >= 800u && x < 1120u && y >= 460u && y < 620u);
+            float r, g, b, d, mvx, mvy;
+            if (in_car) {
+                const float lx = ((float)x - 800.0f) / 320.0f;
+                const float ly = ((float)y - 460.0f) / 160.0f;
+                // Detailed stationary blue/silver player car.
+                r = 0.18f + 0.10f * sinf(lx * 12.0f + ly * 6.0f);
+                g = 0.34f + 0.12f * sinf(ly * 8.0f);
+                b = 0.72f + 0.12f * cosf(lx * 10.0f);
+                bool stripe = (ly >= 0.46f && ly < 0.54f && lx >= 0.08f && lx < 0.92f);
+                if (stripe) { r = 0.90f; g = 0.90f; b = 0.92f; }
+                bool glass = (lx >= 0.30f && lx < 0.70f && ly >= 0.16f && ly < 0.40f);
+                if (glass) { r = 0.08f; g = 0.12f; b = 0.18f; }
+                bool lamp_l = (lx >= 0.04f && lx < 0.10f && ly >= 0.26f && ly < 0.38f);
+                bool lamp_r = (lx >= 0.90f && lx < 0.96f && ly >= 0.26f && ly < 0.38f);
+                if (lamp_l || lamp_r) { r = 0.95f; g = 0.88f; b = 0.55f; }
+                d = 0.85f;
+                mvx = 0.0f;
+                mvy = 0.0f;
+            } else {
+                float sx = (float)x - scroll;
+                float fy = (float)y;
+                car13_road_base(sx, fy, &r, &g, &b);
+                // Stationary dynamic shadow cast on the road surface.
+                if (x >= CAR13_SHADOW_X0 && x < CAR13_SHADOW_X1 &&
+                    y >= CAR13_SHADOW_Y0 && y < CAR13_SHADOW_Y1) {
+                    r *= 0.22f; g *= 0.22f; b *= 0.22f;
+                }
+                d = 0.20f; // road/shadow receiver depth
+                mvx = -CAR13_SCROLL_DX / (float)w;
+                mvy = 0.0f;
+            }
+            rgba[idx * 4 + 0] = (uint8_t)fminf(255.0f, fmaxf(0.0f, r * 255.0f));
+            rgba[idx * 4 + 1] = (uint8_t)fminf(255.0f, fmaxf(0.0f, g * 255.0f));
+            rgba[idx * 4 + 2] = (uint8_t)fminf(255.0f, fmaxf(0.0f, b * 255.0f));
+            rgba[idx * 4 + 3] = 255;
+            if (depth) depth[idx] = d;
+            if (mv_rg) {
+                mv_rg[idx * 2 + 0] = mvx;
+                mv_rg[idx * 2 + 1] = mvy;
+            }
+        }
+    }
+}
+
+static double compute_psnr_mask(
+    const uint8_t *a,
+    const uint8_t *b,
+    uint32_t w,
+    uint32_t h,
+    const uint8_t *mask
+) {
+    double mse = 0.0;
+    size_t count = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            if (!mask[(size_t)y * w + x]) continue;
+            size_t idx = ((size_t)y * w + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                double d = (double)a[idx + c] - (double)b[idx + c];
+                mse += d * d;
+                count++;
+            }
+        }
+    }
+    if (count == 0) return 0.0;
+    mse /= (double)count;
+    if (mse < 1e-9) return 99.0;
+    return 10.0 * log10((255.0 * 255.0) / mse);
+}
+
+static inline double luma_at(const uint8_t *p);
+
+static void compute_psnr_rect(
+    const uint8_t *a,
+    const uint8_t *b,
+    uint32_t w,
+    uint32_t x0,
+    uint32_t x1,
+    uint32_t y0,
+    uint32_t y1,
+    double *out_psnr,
+    double *out_mean_diff
+) {
+    double mse = 0.0;
+    double sum_diff = 0.0;
+    size_t count = 0;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            size_t idx = ((size_t)y * w + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                double d = (double)a[idx + c] - (double)b[idx + c];
+                mse += d * d;
+                count++;
+            }
+            sum_diff += luma_at(a + idx) - luma_at(b + idx);
+        }
+    }
+    double n = (double)((x1 - x0) * (y1 - y0));
+    double m = (count > 0) ? (mse / (double)count) : 0.0;
+    *out_psnr = (m < 1e-9) ? 99.0 : 10.0 * log10((255.0 * 255.0) / m);
+    *out_mean_diff = (n > 0.0) ? (sum_diff / n) : 0.0;
+}
+
+static double red_car_centroid_x(
+    const uint8_t *out,
+    uint32_t w,
+    uint32_t y0,
+    uint32_t y1
+) {
+    double sum_x = 0.0;
+    uint64_t count = 0;
+    for (uint32_t y = y0; y < y1; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t idx = ((size_t)y * w + x) * 4;
+            int r = out[idx + 0];
+            int g = out[idx + 1];
+            int b = out[idx + 2];
+            bool red_or_lamp = (r > 150 && (r > g + 30 ||
+                                            (g > 170 && b > 170) ||
+                                            (r > 200 && g > 150 && b < 180)));
+            if (!red_or_lamp) continue;
+            sum_x += (double)x + 0.5;
+            count++;
+        }
+    }
+    return (count > 0) ? (sum_x / (double)count) : -1.0;
+}
+
 static double compute_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h);
 
 typedef void (*MfgSceneFn)(uint8_t *, float *, float *, uint32_t, uint32_t, float);
@@ -2452,6 +2730,215 @@ int main(void) {
             free(cut_out);
             free(cut_depth);
             free(cut_mv);
+        }
+
+
+        // ---- v1.2 Test 12: fast-moving car across static textured road ----
+        {
+            render_car12_scene(prev_cpu, NULL, NULL, W, H, 0.0f);
+            render_car12_scene(curr_cpu, depth_cpu, mv_cpu, W, H, 1.0f);
+            id<MTLTexture> car_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> car_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> car_tex_depth = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> car_tex_mv = [device newTextureWithDescriptor:mv_desc];
+            [car_tex_prev replaceRegion:region mipmapLevel:0 withBytes:prev_cpu bytesPerRow:W * 4];
+            [car_tex_curr replaceRegion:region mipmapLevel:0 withBytes:curr_cpu bytesPerRow:W * 4];
+            [car_tex_depth replaceRegion:region mipmapLevel:0 withBytes:depth_cpu bytesPerRow:W * sizeof(float)];
+            [car_tex_mv replaceRegion:region mipmapLevel:0 withBytes:mv_cpu bytesPerRow:W * 2 * sizeof(float)];
+            MetalMfgFrameInputs car_inputs = {
+                .color_prev = (__bridge void *)car_tex_prev,
+                .color_curr = (__bridge void *)car_tex_curr,
+                .depth_curr = (__bridge void *)car_tex_depth,
+                .motion_vectors = (__bridge void *)car_tex_mv,
+            };
+            const uint32_t car_mults[3] = {4u, 10u, 10u};
+            const MetalMfgMode car_modes[3] = {
+                METAL_MFG_MODE_INTERPOLATE,
+                METAL_MFG_MODE_INTERPOLATE,
+                METAL_MFG_MODE_EXTRAPOLATE,
+            };
+            const char *car_names[3] = {"x4 INTERP", "x10 INTERP", "x10 EXTRAP"};
+            double car12_min_psnr[3] = {999.0, 999.0, 999.0};
+            double car12_max_centroid_err[3] = {0.0, 0.0, 0.0};
+            for (int ci = 0; ci < 3; ++ci) {
+                const uint32_t M = car_mults[ci];
+                const uint32_t gen = M - 1u;
+                MetalMfgConfig ccfg = {
+                    .width = W,
+                    .height = H,
+                    .multiplier = M,
+                    .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                    .mv_scale_x = 1.0f,
+                    .mv_scale_y = 1.0f,
+                    .reversed_z = true,
+                    .mode = car_modes[ci],
+                };
+                MetalMfgContext *cctx = metal_mfg_create((__bridge void *)device, &ccfg);
+                if (!cctx) {
+                    fprintf(stderr, "FAIL: fast-car context create failed (%s)\n", car_names[ci]);
+                    return 95;
+                }
+                id<MTLTexture> couts[9];
+                void *cout_ptrs[9];
+                for (uint32_t i = 0; i < gen; ++i) {
+                    couts[i] = [device newTextureWithDescriptor:rgba_desc];
+                    cout_ptrs[i] = (__bridge void *)couts[i];
+                }
+                id<MTLCommandBuffer> ccb = [queue commandBuffer];
+                if (!metal_mfg_encode_burst(cctx, (__bridge void *)ccb, &car_inputs,
+                                            cout_ptrs, gen)) {
+                    fprintf(stderr, "FAIL: fast-car burst encode failed (%s)\n", car_names[ci]);
+                    return 96;
+                }
+                [ccb commit];
+                [ccb waitUntilCompleted];
+                for (uint32_t i = 0; i < gen; ++i) {
+                    const float frac = (float)(i + 1u) / (float)M;
+                    const bool is_extrap = (car_modes[ci] == METAL_MFG_MODE_EXTRAPOLATE);
+                    const float t_gt = is_extrap ? (1.0f + frac) : frac;
+                    render_car12_scene(gt_cpu, NULL, NULL, W, H, t_gt);
+                    [couts[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                    const float expected_cx = CAR12_CENTER_X0 + t_gt * CAR12_DX;
+                    double centroid = red_car_centroid_x(out_cpu, W,
+                                                          (uint32_t)CAR12_Y0,
+                                                          (uint32_t)(CAR12_Y0 + CAR12_H));
+                    double cent_err = fabs(centroid - (double)expected_cx);
+                    if (cent_err > car12_max_centroid_err[ci]) {
+                        car12_max_centroid_err[ci] = cent_err;
+                    }
+                    // Car-body masked PSNR using an eroded geometric mask buffer.
+                    static uint8_t car_mask[1920 * 1080];
+                    memset(car_mask, 0, (size_t)W * H);
+                    const uint32_t mx0 = (uint32_t)fmaxf(0.0f, expected_cx - 0.5f * CAR12_W + 4.0f);
+                    const uint32_t mx1 = (uint32_t)fminf((float)W, expected_cx + 0.5f * CAR12_W - 4.0f);
+                    const uint32_t my0 = (uint32_t)(CAR12_Y0 + 4.0f);
+                    const uint32_t my1 = (uint32_t)(CAR12_Y0 + CAR12_H - 4.0f);
+                    for (uint32_t y = my0; y < my1; ++y) {
+                        for (uint32_t x = mx0; x < mx1; ++x) {
+                            car_mask[(size_t)y * W + x] = 1u;
+                        }
+                    }
+                    double psnr = compute_psnr_mask(out_cpu, gt_cpu, W, H, car_mask);
+                    if (psnr < car12_min_psnr[ci]) car12_min_psnr[ci] = psnr;
+                    if (is_extrap) {
+                        printf("  v1.2 fast-car %s alpha=%.2f: centroid=%.2f expected=%.2f err=%.2f px | body_PSNR=%.2f dB\n",
+                               car_names[ci], frac, centroid, expected_cx, cent_err, psnr);
+                    }
+                }
+                printf("  v1.2 fast-car %s (60 px/frame): min_body_PSNR=%.2f dB | max_centroid_err=%.2f px\n",
+                       car_names[ci], car12_min_psnr[ci], car12_max_centroid_err[ci]);
+                if (car_modes[ci] == METAL_MFG_MODE_INTERPOLATE) {
+                    const double psnr_gate = (M == 4u) ? 34.0 : 32.0;
+                    if (car12_min_psnr[ci] < psnr_gate) {
+                        fprintf(stderr, "FAIL: fast-car %s body PSNR %.2f dB < %.1f dB\n",
+                                car_names[ci], car12_min_psnr[ci], psnr_gate);
+                        return 97;
+                    }
+                    if (car12_max_centroid_err[ci] > 1.5) {
+                        fprintf(stderr, "FAIL: fast-car %s centroid error %.2f px > 1.5 px\n",
+                                car_names[ci], car12_max_centroid_err[ci]);
+                        return 98;
+                    }
+                } else {
+                    if (car12_max_centroid_err[ci] > 2.5) {
+                        fprintf(stderr, "FAIL: fast-car %s centroid error %.2f px > 2.5 px\n",
+                                car_names[ci], car12_max_centroid_err[ci]);
+                        return 99;
+                    }
+                }
+                metal_mfg_destroy(cctx);
+            }
+        }
+
+        // ---- v1.2 Test 13: driving car + dynamic stationary road shadow ----
+        {
+            render_car13_scene(prev_cpu, NULL, NULL, W, H, 0.0f);
+            render_car13_scene(curr_cpu, depth_cpu, mv_cpu, W, H, 1.0f);
+            id<MTLTexture> sh_tex_prev = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> sh_tex_curr = [device newTextureWithDescriptor:rgba_desc];
+            id<MTLTexture> sh_tex_depth = [device newTextureWithDescriptor:depth_desc];
+            id<MTLTexture> sh_tex_mv = [device newTextureWithDescriptor:mv_desc];
+            [sh_tex_prev replaceRegion:region mipmapLevel:0 withBytes:prev_cpu bytesPerRow:W * 4];
+            [sh_tex_curr replaceRegion:region mipmapLevel:0 withBytes:curr_cpu bytesPerRow:W * 4];
+            [sh_tex_depth replaceRegion:region mipmapLevel:0 withBytes:depth_cpu bytesPerRow:W * sizeof(float)];
+            [sh_tex_mv replaceRegion:region mipmapLevel:0 withBytes:mv_cpu bytesPerRow:W * 2 * sizeof(float)];
+            MetalMfgFrameInputs sh_inputs = {
+                .color_prev = (__bridge void *)sh_tex_prev,
+                .color_curr = (__bridge void *)sh_tex_curr,
+                .depth_curr = (__bridge void *)sh_tex_depth,
+                .motion_vectors = (__bridge void *)sh_tex_mv,
+            };
+            MetalMfgConfig shcfg = {
+                .width = W,
+                .height = H,
+                .multiplier = 4,
+                .backend = METAL_MFG_BACKEND_COMPUTE_WARP,
+                .mv_scale_x = 1.0f,
+                .mv_scale_y = 1.0f,
+                .reversed_z = true,
+                .mode = METAL_MFG_MODE_INTERPOLATE,
+            };
+            MetalMfgContext *shctx = metal_mfg_create((__bridge void *)device, &shcfg);
+            if (!shctx) {
+                fprintf(stderr, "FAIL: shadow test context create failed\n");
+                return 100;
+            }
+            id<MTLTexture> shouts[3];
+            void *shout_ptrs[3];
+            for (uint32_t i = 0; i < 3; ++i) {
+                shouts[i] = [device newTextureWithDescriptor:rgba_desc];
+                shout_ptrs[i] = (__bridge void *)shouts[i];
+            }
+            id<MTLCommandBuffer> shcb = [queue commandBuffer];
+            if (!metal_mfg_encode_burst(shctx, (__bridge void *)shcb, &sh_inputs, shout_ptrs, 3)) {
+                fprintf(stderr, "FAIL: shadow test burst encode failed\n");
+                return 101;
+            }
+            [shcb commit];
+            [shcb waitUntilCompleted];
+            double shadow_min_psnr = 999.0;
+            double out_min_psnr = 999.0;
+            double out_max_mean_diff = 0.0;
+            for (uint32_t i = 0; i < 3; ++i) {
+                const float t = (float)(i + 1) / 4.0f;
+                render_car13_scene(gt_cpu, NULL, NULL, W, H, t);
+                [shouts[i] getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+                double sh_psnr = 0.0, sh_mdiff = 0.0;
+                compute_psnr_rect(out_cpu, gt_cpu, W,
+                                  CAR13_SHADOW_X0, CAR13_SHADOW_X1,
+                                  CAR13_SHADOW_Y0, CAR13_SHADOW_Y1,
+                                  &sh_psnr, &sh_mdiff);
+                double l_psnr = 0.0, l_mdiff = 0.0;
+                compute_psnr_rect(out_cpu, gt_cpu, W, 700u, 770u,
+                                  CAR13_SHADOW_Y0, CAR13_SHADOW_Y1,
+                                  &l_psnr, &l_mdiff);
+                double r_psnr = 0.0, r_mdiff = 0.0;
+                compute_psnr_rect(out_cpu, gt_cpu, W, 1150u, 1220u,
+                                  CAR13_SHADOW_Y0, CAR13_SHADOW_Y1,
+                                  &r_psnr, &r_mdiff);
+                if (sh_psnr < shadow_min_psnr) shadow_min_psnr = sh_psnr;
+                if (l_psnr < out_min_psnr) out_min_psnr = l_psnr;
+                if (r_psnr < out_min_psnr) out_min_psnr = r_psnr;
+                if (fabs(l_mdiff) > out_max_mean_diff) out_max_mean_diff = fabs(l_mdiff);
+                if (fabs(r_mdiff) > out_max_mean_diff) out_max_mean_diff = fabs(r_mdiff);
+                printf("  v1.2 dynamic-shadow x4 t=%.2f: shadow_PSNR=%.2f dB | left_zone PSNR=%.2f dB meanDelta=%.2f | right_zone PSNR=%.2f dB meanDelta=%.2f\n",
+                       t, sh_psnr, l_psnr, l_mdiff, r_psnr, r_mdiff);
+                if (sh_psnr < 28.0) {
+                    fprintf(stderr, "FAIL: dynamic-shadow footprint PSNR %.2f dB < 28.0 dB at t=%.2f\n",
+                            sh_psnr, t);
+                    return 102;
+                }
+                if (l_psnr < 30.0 || r_psnr < 30.0 ||
+                    fabs(l_mdiff) >= 8.0 || fabs(r_mdiff) >= 8.0) {
+                    fprintf(stderr, "FAIL: dynamic-shadow ghost outside footprint at t=%.2f "
+                                    "(leftPSNR=%.2f rightPSNR=%.2f leftDelta=%.2f rightDelta=%.2f)\n",
+                            t, l_psnr, r_psnr, l_mdiff, r_mdiff);
+                    return 103;
+                }
+            }
+            printf("  v1.2 dynamic-shadow x4 summary: min_shadow_PSNR=%.2f dB | min_outside_PSNR=%.2f dB | max_outside_meanDelta=%.2f\n",
+                   shadow_min_psnr, out_min_psnr, out_max_mean_diff);
+            metal_mfg_destroy(shctx);
         }
 
         free(prev_cpu);

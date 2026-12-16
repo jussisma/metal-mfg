@@ -1,3 +1,4 @@
+BUILD_DIR ?= build
 CC := clang
 CFLAGS := -O2 -Wall -Wextra -Werror -fobjc-arc -Iinclude
 FRAMEWORKS := -framework Foundation -framework Metal -framework QuartzCore -weak_framework MetalFX
@@ -5,34 +6,34 @@ VIEWER_FRAMEWORKS := -framework AppKit -framework CoreGraphics -framework CoreTe
 
 .PHONY: all test viewer bench clean
 
-all: build/libmetal_mfg.dylib build/test_mfg_gpu
+all: $(BUILD_DIR)/libmetal_mfg.dylib $(BUILD_DIR)/test_mfg_gpu
 
-build:
-	mkdir -p build
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
-build/mfg_shader_embed.h: shaders/mfg_interpolate.metal | build
-	python3 -c 'import pathlib; s=pathlib.Path("shaders/mfg_interpolate.metal").read_text(); esc="".join(f"\\x{b:02x}" for b in s.encode("utf-8")); pathlib.Path("build/mfg_shader_embed.h").write_text(f"static const char MFG_SHADER_EMBED[] = \"{esc}\";\n")'
+$(BUILD_DIR)/mfg_shader_embed.h: shaders/mfg_interpolate.metal | $(BUILD_DIR)
+	python3 -c 'import pathlib; s=pathlib.Path("shaders/mfg_interpolate.metal").read_text(); esc="".join(f"\\x{b:02x}" for b in s.encode("utf-8")); pathlib.Path("$(BUILD_DIR)/mfg_shader_embed.h").write_text(f"static const char MFG_SHADER_EMBED[] = \"{esc}\";\n")'
 
-build/libmetal_mfg.dylib: src/metal_mfg.m src/mfg_presenter.m include/metal_mfg.h include/metal_mfg_presenter.h build/mfg_shader_embed.h | build
-	$(CC) $(CFLAGS) -arch arm64 -arch x86_64 -Ibuild -dynamiclib -install_name @rpath/libmetal_mfg.dylib src/metal_mfg.m src/mfg_presenter.m $(FRAMEWORKS) -o $@
+$(BUILD_DIR)/libmetal_mfg.dylib: src/metal_mfg.m src/mfg_presenter.m include/metal_mfg.h include/metal_mfg_presenter.h $(BUILD_DIR)/mfg_shader_embed.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -arch arm64 -arch x86_64 -I$(BUILD_DIR) -dynamiclib -install_name @rpath/libmetal_mfg.dylib src/metal_mfg.m src/mfg_presenter.m $(FRAMEWORKS) -o $@
 
-build/test_mfg_gpu: tests/test_mfg_gpu.m include/metal_mfg.h include/metal_mfg_presenter.h build/libmetal_mfg.dylib | build
-	$(CC) $(CFLAGS) tests/test_mfg_gpu.m -Lbuild -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
+$(BUILD_DIR)/test_mfg_gpu: tests/test_mfg_gpu.m include/metal_mfg.h include/metal_mfg_presenter.h $(BUILD_DIR)/libmetal_mfg.dylib | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tests/test_mfg_gpu.m -L$(BUILD_DIR) -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
 
-build/mfg_viewer: tools/mfg_viewer.m build/libmetal_mfg.dylib | build
-	$(CC) $(CFLAGS) tools/mfg_viewer.m -Lbuild -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) $(VIEWER_FRAMEWORKS) -o $@
+$(BUILD_DIR)/mfg_viewer: tools/mfg_viewer.m $(BUILD_DIR)/libmetal_mfg.dylib | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tools/mfg_viewer.m -L$(BUILD_DIR) -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) $(VIEWER_FRAMEWORKS) -o $@
 
-build/mfg_bench: tools/mfg_bench.m include/metal_mfg.h build/libmetal_mfg.dylib | build
-	$(CC) $(CFLAGS) tools/mfg_bench.m -Lbuild -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
+$(BUILD_DIR)/mfg_bench: tools/mfg_bench.m include/metal_mfg.h $(BUILD_DIR)/libmetal_mfg.dylib | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tools/mfg_bench.m -L$(BUILD_DIR) -lmetal_mfg -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
 
-test: build/test_mfg_gpu
-	./build/test_mfg_gpu
+test: $(BUILD_DIR)/test_mfg_gpu
+	./$(BUILD_DIR)/test_mfg_gpu
 
-viewer: build/mfg_viewer
-	@echo "Built build/mfg_viewer — run ./build/mfg_viewer (keys 1-6 switch x1..x6)"
+viewer: $(BUILD_DIR)/mfg_viewer
+	@echo "Built $(BUILD_DIR)/mfg_viewer — run ./$(BUILD_DIR)/mfg_viewer (keys 1-6 switch x1..x6)"
 
-bench: build/mfg_bench
-	./build/mfg_bench
+bench: $(BUILD_DIR)/mfg_bench
+	./$(BUILD_DIR)/mfg_bench
 
 clean:
-	rm -rf build
+	rm -rf $(BUILD_DIR)

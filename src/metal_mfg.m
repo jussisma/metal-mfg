@@ -38,10 +38,36 @@ typedef struct MfgParams {
     uint32_t out_count;
     uint32_t _pad_burst;
     float t_full;
+    uint32_t splat_w;
+    uint32_t splat_h;
+    uint32_t splat_slice_stride;
+    uint32_t has_splat;
 } MfgParams;
 
-_Static_assert(sizeof(MfgParams) == 112, "MfgParams size must match MSL layout");
+_Static_assert(sizeof(MfgParams) == 128, "MfgParams size must match MSL layout");
 _Static_assert(offsetof(MfgParams, t_full) == 108, "MfgParams t_full offset must match MSL layout");
+_Static_assert(offsetof(MfgParams, splat_w) == 112, "MfgParams splat_w offset must match MSL layout");
+_Static_assert(offsetof(MfgParams, splat_slice_stride) == 120, "MfgParams splat_slice_stride offset must match MSL layout");
+_Static_assert(offsetof(MfgParams, has_splat) == 124, "MfgParams has_splat offset must match MSL layout");
+
+typedef struct MfgSplatParams {
+    uint32_t splat_w;
+    uint32_t splat_h;
+    uint32_t slice_stride;
+    uint32_t out_count;
+    uint32_t has_depth;
+    uint32_t reversed_z;
+    uint32_t is_extrap;
+    uint32_t full_w;
+    uint32_t full_h;
+    float mv_gain;
+    float out_t[9];
+} MfgSplatParams;
+
+_Static_assert(sizeof(MfgSplatParams) == 76, "MfgSplatParams size must match MSL layout");
+_Static_assert(offsetof(MfgSplatParams, slice_stride) == 8, "MfgSplatParams slice_stride offset");
+_Static_assert(offsetof(MfgSplatParams, mv_gain) == 36, "MfgSplatParams mv_gain offset");
+_Static_assert(offsetof(MfgSplatParams, out_t) == 40, "MfgSplatParams out_t offset");
 
 typedef struct MfgCalibParams {
     uint32_t full_w;
@@ -94,6 +120,8 @@ struct MetalMfgContext {
     id<MTLComputePipelineState> pso_calib_probe;
     id<MTLComputePipelineState> pso_scene_cut_probe;
     id<MTLComputePipelineState> pso_accel_probe;
+    id<MTLComputePipelineState> pso_splat_clear;
+    id<MTLComputePipelineState> pso_splat_mv_burst;
     id<MTLTexture> mv_prepared;
     id<MTLTexture> mv_prepared_prev;
     bool has_mv_prev;
@@ -101,6 +129,9 @@ struct MetalMfgContext {
     bool mv_calibration_attempted;
     id<MTLBuffer> cut_buf_ring[8];
     uint32_t cut_buf_idx;
+    id<MTLBuffer> splat_buf;
+    uint32_t splat_w;
+    uint32_t splat_h;
 
     // Optical-flow fallback textures (motion_vectors == NULL).
     id<MTLTexture> luma_prev_half;
@@ -195,9 +226,11 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
             @"mfg_calib_probe",
             @"mfg_scene_cut_probe",
             @"mfg_accel_probe",
+            @"mfg_splat_clear",
+            @"mfg_splat_mv_burst",
         ];
-        id<MTLFunction> fns[13] = {nil};
-        id<MTLComputePipelineState> psos[13] = {nil};
+        id<MTLFunction> fns[15] = {nil};
+        id<MTLComputePipelineState> psos[15] = {nil};
         for (NSUInteger i = 0; i < fn_names.count; ++i) {
             fns[i] = [lib newFunctionWithName:fn_names[i]];
             if (!fns[i]) {
@@ -220,6 +253,20 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         id<MTLTexture> mv_prepared_prev = mfg_make_private_texture(device, config->width, config->height,
                                                                    MTLPixelFormatRGBA16Float);
         if (!mv_prepared_prev) return NULL;
+
+        uint32_t splat_w = (config->width + 1u) / 2u;
+        uint32_t splat_h = (config->height + 1u) / 2u;
+        while (splat_w > 1023u || splat_h > 1023u) {
+            splat_w = (splat_w + 1u) / 2u;
+            splat_h = (splat_h + 1u) / 2u;
+        }
+        if (splat_w == 0u) splat_w = 1u;
+        if (splat_h == 0u) splat_h = 1u;
+        id<MTLBuffer> splat_buf =
+            [device newBufferWithLength:(NSUInteger)9u * (NSUInteger)splat_w *
+                                        (NSUInteger)splat_h * sizeof(uint32_t)
+                                options:MTLResourceStorageModePrivate];
+        if (!splat_buf) return NULL;
 
         uint32_t half_w = (config->width + 1u) / 2u;
         uint32_t half_h = (config->height + 1u) / 2u;
@@ -255,6 +302,11 @@ MetalMfgContext *metal_mfg_create(void *mtl_device, const MetalMfgConfig *config
         ctx->pso_calib_probe = psos[10];
         ctx->pso_scene_cut_probe = psos[11];
         ctx->pso_accel_probe = psos[12];
+        ctx->pso_splat_clear = psos[13];
+        ctx->pso_splat_mv_burst = psos[14];
+        ctx->splat_buf = splat_buf;
+        ctx->splat_w = splat_w;
+        ctx->splat_h = splat_h;
         ctx->mv_prepared = mv_prepared;
         ctx->mv_prepared_prev = mv_prepared_prev;
         ctx->has_mv_prev = false;
@@ -297,6 +349,7 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
         for (int i = 0; i < 8; ++i) {
             ctx->cut_buf_ring[i] = nil;
         }
+        ctx->splat_buf = nil;
         ctx->flow_full = nil;
         ctx->flow_half = nil;
         ctx->flow_coarse = nil;
@@ -310,6 +363,8 @@ void metal_mfg_destroy(MetalMfgContext *ctx) {
         ctx->mtlfx_scratch = nil;
         ctx->mtlfx_interp = nil;
 #endif
+        ctx->pso_splat_mv_burst = nil;
+        ctx->pso_splat_clear = nil;
         ctx->pso_flow_upsample = nil;
         ctx->pso_flow_match_fine = nil;
         ctx->pso_flow_match_coarse = nil;
@@ -349,6 +404,10 @@ static MfgParams make_base_params(const MetalMfgContext *ctx, const MetalMfgFram
         .inv_width = 1.0f / (float)ctx->config.width,
         .inv_height = 1.0f / (float)ctx->config.height,
         .t_full = 0.0f,
+        .splat_w = ctx->splat_w,
+        .splat_h = ctx->splat_h,
+        .splat_slice_stride = ctx->splat_w * ctx->splat_h,
+        .has_splat = 0u,
     };
     return params;
 }
@@ -583,6 +642,58 @@ static void encode_accel_probe_dispatch(
          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 }
 
+
+// v1.2: half-res atomic closest-depth forward MV splat for one or more output
+// timestamps. Must be called after encode_compute_preamble in the same
+// concurrent compute encoder; the trailing buffer barrier makes the splat
+// table visible to the synthesis kernels.
+static void encode_splat_dispatch(
+    MetalMfgContext *ctx,
+    id<MTLComputeCommandEncoder> enc,
+    const MetalMfgFrameInputs *inputs,
+    uint32_t out_count,
+    const float *out_t,
+    bool is_extrap,
+    float mv_gain
+) {
+    MfgSplatParams sp = {
+        .splat_w = ctx->splat_w,
+        .splat_h = ctx->splat_h,
+        .slice_stride = ctx->splat_w * ctx->splat_h,
+        .out_count = out_count,
+        .has_depth = inputs->depth_curr != NULL ? 1u : 0u,
+        .reversed_z = ctx->config.reversed_z ? 1u : 0u,
+        .is_extrap = is_extrap ? 1u : 0u,
+        .full_w = ctx->config.width,
+        .full_h = ctx->config.height,
+        .mv_gain = mv_gain,
+        .out_t = {0.0f},
+    };
+    for (uint32_t i = 0; i < out_count && i < 9u; ++i) {
+        sp.out_t[i] = out_t[i];
+    }
+    id<MTLTexture> depth_tex = inputs->depth_curr
+        ? (__bridge id<MTLTexture>)inputs->depth_curr
+        : ctx->mv_prepared;
+
+    MTLSize grid = MTLSizeMake(ctx->splat_w, ctx->splat_h, 1);
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+
+    [enc setComputePipelineState:ctx->pso_splat_clear];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:ctx->splat_buf offset:0 atIndex:1];
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [enc setComputePipelineState:ctx->pso_splat_mv_burst];
+    [enc setTexture:ctx->mv_prepared atIndex:0];
+    [enc setTexture:depth_tex atIndex:1];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:ctx->splat_buf offset:0 atIndex:1];
+    [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
 static void encode_interp_dispatch_ex(
     MetalMfgContext *ctx,
     id<MTLComputeCommandEncoder> enc,
@@ -598,6 +709,7 @@ static void encode_interp_dispatch_ex(
     MfgParams params = make_interp_params(ctx, inputs, t);
     params.mv_gain = mv_gain;
     params.t_full = t_full;
+    params.has_splat = 1u;
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
     id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
 
@@ -610,6 +722,7 @@ static void encode_interp_dispatch_ex(
     [enc setTexture:depth_prev_tex atIndex:5];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
+    [enc setBuffer:ctx->splat_buf offset:0 atIndex:2];
     MTLSize groups = MTLSizeMake((ctx->config.width + 15u) / 16u,
                                  (ctx->config.height + 15u) / 16u, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
@@ -643,10 +756,14 @@ static void encode_interp_burst_dispatch(
 ) {
     MfgParams params = make_interp_params(ctx, inputs, 0.5f);
     params.mv_gain = 1.0f;
+    params.has_splat = 1u;
     params.out_count = out_count;
+    float out_t[9] = {0.0f};
     for (uint32_t i = 0; i < out_count; ++i) {
-        params.out_t[i] = (float)(i + 1u) / (float)eff_mult;
+        out_t[i] = (float)(i + 1u) / (float)eff_mult;
+        params.out_t[i] = out_t[i];
     }
+    encode_splat_dispatch(ctx, enc, inputs, out_count, out_t, false, 1.0f);
     id<MTLTexture> depth_tex = inputs->depth_curr ? (__bridge id<MTLTexture>)inputs->depth_curr : ctx->mv_prepared;
     id<MTLTexture> depth_prev_tex = inputs->depth_prev ? (__bridge id<MTLTexture>)inputs->depth_prev : depth_tex;
     id<MTLTexture> default_out = (__bridge id<MTLTexture>)out_textures[0];
@@ -665,6 +782,7 @@ static void encode_interp_burst_dispatch(
     [enc setTexture:depth_prev_tex atIndex:13];
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
+    [enc setBuffer:ctx->splat_buf offset:0 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake((ctx->config.width + 15u) / 16u,
                                           (ctx->config.height + 15u) / 16u, 1)
          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -704,6 +822,8 @@ static void encode_compute_frame_concurrent(
     id<MTLComputeCommandEncoder> enc =
         [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     encode_compute_preamble(ctx, enc, inputs, cut_buf, cut_probe, false, false);
+    float out_t[1] = {t};
+    encode_splat_dispatch(ctx, enc, inputs, 1u, out_t, false, 1.0f);
     encode_interp_dispatch(ctx, enc, inputs, t, out_color, cut_buf);
     [enc endEncoding];
 }
@@ -717,9 +837,12 @@ static void encode_extrap_dispatch(
     id<MTLTexture> out_color,
     id<MTLBuffer> cut_buf
 ) {
+    float out_t[1] = {alpha};
+    encode_splat_dispatch(ctx, enc, inputs, 1u, out_t, true, 1.0f);
     MfgParams params = make_interp_params(ctx, inputs, alpha);
     params.mv_gain = 1.0f;
     params.has_mv_prev = use_mv_prev ? 1u : 0u;
+    params.has_splat = 1u;
     id<MTLTexture> color_prev = inputs->color_prev
         ? (__bridge id<MTLTexture>)inputs->color_prev
         : (__bridge id<MTLTexture>)inputs->color_curr;
@@ -738,6 +861,7 @@ static void encode_extrap_dispatch(
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
     [enc setBuffer:cut_buf offset:sizeof(MfgCutState) atIndex:2];
+    [enc setBuffer:ctx->splat_buf offset:0 atIndex:3];
     MTLSize groups = MTLSizeMake((ctx->config.width + 15u) / 16u,
                                  (ctx->config.height + 15u) / 16u, 1);
     MTLSize tg = MTLSizeMake(16, 16, 1);
@@ -757,10 +881,14 @@ static void encode_extrap_burst_dispatch(
     MfgParams params = make_interp_params(ctx, inputs, 0.5f);
     params.mv_gain = 1.0f;
     params.has_mv_prev = use_mv_prev ? 1u : 0u;
+    params.has_splat = 1u;
     params.out_count = out_count;
+    float out_t[9] = {0.0f};
     for (uint32_t i = 0; i < out_count; ++i) {
-        params.out_t[i] = (float)(i + 1u) / (float)eff_mult;
+        out_t[i] = (float)(i + 1u) / (float)eff_mult;
+        params.out_t[i] = out_t[i];
     }
+    encode_splat_dispatch(ctx, enc, inputs, out_count, out_t, true, 1.0f);
     id<MTLTexture> color_prev = inputs->color_prev
         ? (__bridge id<MTLTexture>)inputs->color_prev
         : (__bridge id<MTLTexture>)inputs->color_curr;
@@ -785,6 +913,7 @@ static void encode_extrap_burst_dispatch(
     [enc setBytes:&params length:sizeof(params) atIndex:0];
     [enc setBuffer:cut_buf offset:0 atIndex:1];
     [enc setBuffer:cut_buf offset:sizeof(MfgCutState) atIndex:2];
+    [enc setBuffer:ctx->splat_buf offset:0 atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake((ctx->config.width + 15u) / 16u,
                                           (ctx->config.height + 15u) / 16u, 1)
          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -1197,8 +1326,13 @@ bool metal_mfg_encode_burst(
                         id<MTLComputeCommandEncoder> enc =
                             [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                         encode_compute_preamble(ctx, enc, inputs, cut_buf, cut_probe, false, false);
+                        float t_half0[1] = {0.25f};
+                        encode_splat_dispatch(ctx, enc, inputs, 1u, t_half0, false, 0.5f);
                         encode_interp_dispatch_ex(ctx, enc, inputs, color_prev, ctx->mtlfx_scratch,
                                                   0.5f, 0.5f, 0.25f, c0, cut_buf);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        float t_half1[1] = {0.75f};
+                        encode_splat_dispatch(ctx, enc, inputs, 1u, t_half1, false, 0.5f);
                         encode_interp_dispatch_ex(ctx, enc, inputs, ctx->mtlfx_scratch, color_curr,
                                                   0.5f, 0.5f, 0.75f, c2, cut_buf);
                         [enc endEncoding];

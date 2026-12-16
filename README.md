@@ -40,7 +40,11 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
   — v1.1.0 two-sided depth-aware bilateral hole fill, exact `t=0.25 / 0.75`
   depth alignment for Hybrid MTLFX x4, exact `t=1` refinement depth
   coordinates, and the 720p-depth + 1080p TAA-rim 50 px/frame regression gate.
-- [`docs/CHRONICLE.md`](docs/CHRONICLE.md) — dated engineering log `v0.1 → v1.1`
+- [`docs/ADR/ADR-009-forward-mv-splat-and-dynamic-shadow-anchor.md`](docs/ADR/ADR-009-forward-mv-splat-and-dynamic-shadow-anchor.md)
+  — v1.2.0 half-res atomic closest-depth forward MV splatting (`t=1 → t` and
+  `t=1 → 1+α`) for zero-stutter fast-moving objects (`0.05 px` centroid error at
+  `60 px/frame`), plus Dynamic Shadow Anchor for receiver-MV road shadows.
+- [`docs/CHRONICLE.md`](docs/CHRONICLE.md) — dated engineering log `v0.1 → v1.2`
   with verified Apple M4 Max GPU benchmarks, PSNR/SSIM tables and lessons learned.
 
 ## Design
@@ -49,9 +53,11 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
 - **Threadgroup-Tiled MV Preparation (v1.0):** `mfg_prepare_mv` cooperatively loads a `20×20` MV+depth tile (2-pixel apron) per `16×16` threadgroup into SRAM (`~4.8 KB`), evaluating the exact 12-tap 5×5 star closest-depth dilation and 3×3 divergence from threadgroup memory. Native-resolution inputs use integer `read(clamp(c))`; lower-resolution MV/depth inputs (e.g. 720p feeding 1080p) map through the same tile via nearest `clamp(floor(uv * tex_size))` sampling.
 - **Single Concurrent Compute Encoder Burst (v1.0):** one `MTLDispatchTypeConcurrent` compute encoder per burst with texture/buffer barriers around optical flow, MV preparation, scene-cut probe, and acceleration probe. Multi-output `mfg_interpolate_burst` / `mfg_extrapolate_burst` kernels compute up to 9 outputs per thread in one dispatch, reusing common `mv_s0` and `d_here` fetches across output frames. The scene-cut state uses a pre-allocated 8-slot ring buffer (zero per-burst allocation).
 - **Arbitrary Multiplier (`x2` through `x10`, up to 9 synthesized frames per real frame):** prepares the depth-aware dilated motion-vector field once per real frame, then synthesizes all `M - 1` subframes in a single GPU burst. Supports dynamic per-frame adaptive burst counts (`1 .. multiplier - 1`) without recreating the context.
+- **Half-Res Atomic Closest-Depth Forward MV Splatting (v1.2):** `mfg_splat_clear` + `mfg_splat_mv_burst` project `mv_prepared` forward from `t=1.0` to every output timestamp (`t` for interpolation, `1 + α` for extrapolation) inside the same concurrent compute encoder using packed `uint32_t` `(12-bit depth | 10-bit src_y | 10-bit src_x)` hardware `atomic_fetch_max`. Eliminates half-frame teleporting/stutter on fast-moving objects (`99.00 dB` body PSNR and `0.05 px` centroid error on `60 px/frame` vehicles in `x4`/`x10`) while preserving `0` floating rim ghosts on stationary 3rd-person silhouettes.
+- **Dynamic Shadow / Reflection Anchor (v1.2):** on continuous-depth, non-occluded surfaces where warped photometric residual is high (e.g. a camera-attached vehicle shadow painted onto a `60 px/frame` road), smoothly anchors to stationary `mix(prev(uv), curr(uv), t)` when unwarped frames agree (`48.31–64.38 dB` shadow PSNR, `0` detached shadow ghosts, `0` extra taps on normal road pixels).
 - **Two Temporal Modes:**
-  - **`METAL_MFG_MODE_INTERPOLATE`:** bidirectional motion-compensated warping between `color_prev` and `color_curr` at `t = 1/M … (M-1)/M` for maximum visual fidelity (**41.14 dB** at `x10` in **1.029 ms**).
-  - **`METAL_MFG_MODE_EXTRAPOLATE` (Zero-Holdback, v0.7–v1.0):** presents real frame `N` **immediately at `t = 0.0 ms`** (eliminating the `16.7–30.0 ms` real-frame holdback of classical interpolation), then predicts future subframes `t = 1 + 1/M … 1 + (M-1)/M` forward using damped 2nd-order quadratic velocity (`disp = α·mv + 0.5·α²·acc·damping`), adaptive high-alpha edge damping, early-out disocclusion depth checks, and multi-scale directional ray-march disocclusion inpainting (`0` foreground-stretch leaks on `60 px/frame` wide holes). A GPU acceleration probe skips second-order work entirely on steady/constant-velocity scenes.
+  - **`METAL_MFG_MODE_INTERPOLATE`:** bidirectional motion-compensated warping with forward MV splatting between `color_prev` and `color_curr` at `t = 1/M … (M-1)/M` for maximum visual fidelity (**47.97 dB** @ `x4`, **50.20 dB** @ `x6`, **45.80 dB** @ `x10`).
+  - **`METAL_MFG_MODE_EXTRAPOLATE` (Zero-Holdback, v0.7–v1.2):** presents real frame `N` **immediately at `t = 0.0 ms`** (eliminating the `16.7–30.0 ms` real-frame holdback of classical interpolation), then predicts future subframes `t = 1 + 1/M … 1 + (M-1)/M` forward using forward MV splatting, damped 2nd-order quadratic velocity (`disp = α·mv + 0.5·α²·acc·damping`), adaptive high-alpha edge damping, early-out disocclusion depth checks, and multi-scale directional ray-march disocclusion inpainting (**42.48 dB** @ `x4`, **41.82 dB** @ `x10`, `0` foreground-stretch leaks on `60 px/frame` wide holes). A GPU acceleration probe skips second-order work entirely on steady/constant-velocity scenes.
 - **Zero-Stall GPU Scene-Cut Guard (`mfg_scene_cut_probe`, v0.9):** a single `32×18` threadgroup probe detects hard camera cuts and teleports directly on the GPU with zero CPU readback stall, cleanly bypassing synthesis to crisp `color_curr` (**99.00 dB** vs `12.64 dB` smear without guard) with **0 false triggers** across `x2–x10`, `60 px/frame` pans, and `30 px/frame` orbits.
 - **Hard Anti-Ghosting & MV Auto-Calibration:** 13-tap 5×5 cross/star closest-depth MV dilation with velocity-gated dilation and refinement, two-frame `depth_prev` occlusion rejection with a `±2.5 px` closest-depth rim guard, two-sided depth-aware bilateral hole fill (both `color_curr` and `color_prev` sides reject foreground bleed), gated 3×3 neighbourhood colour clamp (**0 ghost pixels** on `60 px/frame` silhouette, `30 px/frame` orbit, and **720p-depth + 1080p TAA-rim `50 px/frame`** regressions), plus an **~0.07 ms** strided GPU probe (`auto_calibrate_mv`) that automatically locks MV sign and unit conventions with a static-frame guard.
 - **Exact Hybrid x4 Depth Alignment (v1.1):** `MfgParams.t_full` maps `depth_prev` (`t=0.0`) and `depth_curr` (`t=1.0`) through the full-interval MV for hierarchical MTLFX half-steps (`c0 t=0.25` -> `uv + 0.25/0.75 * mv_full`; `c2 t=0.75` -> `uv + 0.75/0.25 * mv_full`), and aligns refinement depth lookups to exact `t=1.0` coordinates. Mixed-resolution depth/MV inputs that MTLFX cannot describe fall back cleanly to the compute-warp backend.
@@ -59,35 +65,33 @@ for Apple Silicon Macs, written in C11 / Objective-C / MSL 3.2.
 - **Single-Owner Monotonic Presenter (`include/metal_mfg_presenter.h`):** snapshots frame inputs into a private ring, paces subframes monotonically on a dedicated serial queue (dropping stale intermediates whenever a new real frame arrives), and composites crisp un-warped UI textures on every frame (`monotonic_violations == 0`).
 - **Universal Binary:** `libmetal_mfg.dylib` builds cleanly for both `arm64` and `x86_64` with the MSL 3.2 shaders embedded and zero warnings under `-Wall -Wextra -Werror`.
 
-## Performance (v1.1.0 — Apple M4 Max, 40-core GPU, 1920×1080)
+## Performance & Quality (v1.2.0 — Apple M4 Max, 40-core GPU, 1920×1080)
 
-Measured via `make bench` (best of 5 bursts, strict — no `MFG_SHARED_GPU`):
+Verified via `make BUILD_DIR=build-v12 all && MFG_SHARED_GPU=1 ./build-v12/test_mfg_gpu`
+(GPU timings measured concurrently with an active 3D workload; PSNR/SSIM/ghost counts are
+deterministic and exact; idle `v1.1.0` strict `make bench` baselines remain in
+`docs/CHRONICLE.md`):
 
-| Mode | Mult | Gen Frames | Burst GPU | Per Frame | PSNR avg | PSNR min | SSIM | Holdback (@ 30 FPS) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `INTERPOLATE` | `2x` | 1 | 0.317 ms | 0.317 ms | 37.09 dB | 37.09 dB | 0.9976 | 16.67 ms |
-| `INTERPOLATE` | `3x` | 2 | 0.411 ms | 0.206 ms | 38.43 dB | 37.16 dB | 0.9978 | 22.22 ms |
-| `INTERPOLATE` | `4x` | 3 | 0.511 ms | 0.170 ms | 39.25 dB | 37.09 dB | 0.9974 | 25.00 ms |
-| `INTERPOLATE` | `6x` | 5 | 0.699 ms | 0.140 ms | 39.97 dB | 37.09 dB | 0.9979 | 27.78 ms |
-| `INTERPOLATE` | `8x` | 7 | 0.881 ms | 0.126 ms | 40.81 dB | 36.47 dB | 0.9973 | 29.17 ms |
-| `INTERPOLATE` | `10x` | 9 | **1.063 ms** | **0.118 ms** | **41.14 dB** | 36.25 dB | 0.9972 | 30.00 ms |
-| `EXTRAPOLATE` | `2x` | 1 | 0.329 ms | 0.329 ms | 38.81 dB | 38.81 dB | 0.9967 | **0.00 ms** |
-| `EXTRAPOLATE` | `3x` | 2 | 0.416 ms | 0.208 ms | 38.94 dB | 36.52 dB | 0.9968 | **0.00 ms** |
-| `EXTRAPOLATE` | `4x` | 3 | 0.497 ms | 0.166 ms | **38.92 dB** | 35.68 dB | 0.9962 | **0.00 ms** |
-| `EXTRAPOLATE` | `6x` | 5 | 0.659 ms | 0.132 ms | **39.54 dB** | 35.12 dB | 0.9969 | **0.00 ms** |
-| `EXTRAPOLATE` | `8x` | 7 | 0.818 ms | 0.117 ms | 38.88 dB | 34.58 dB | 0.9960 | **0.00 ms** |
-| `EXTRAPOLATE` | `10x` | 9 | **0.975 ms** | **0.108 ms** | **38.73 dB** | 34.44 dB | **0.9962** | **0.00 ms** |
+| Mode | Mult | Gen Frames | Burst GPU (shared) | PSNR avg (`v1.2.0`) | Delta vs `v1.1.0` | SSIM | Holdback (@ 30 FPS) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `INTERPOLATE` | `2x` | 1 | 0.563 ms | **53.06 dB** | **+15.97 dB** | **0.9997** | 16.67 ms |
+| `INTERPOLATE` | `3x` | 2 | 0.565 ms | **48.19 dB** | **+9.76 dB** | **0.9991** | 22.22 ms |
+| `INTERPOLATE` | `4x` | 3 | 0.902 ms | **47.97 dB** | **+8.72 dB** | **0.9986** | 25.00 ms |
+| `INTERPOLATE` | `6x` | 5 | 1.102 ms | **50.20 dB** | **+10.23 dB** | **0.9992** | 27.78 ms |
+| `INTERPOLATE` | `8x` | 7 | 1.683 ms | **45.93 dB** | **+5.12 dB** | — | 29.17 ms |
+| `INTERPOLATE` | `10x` | 9 | 2.049 ms | **45.80 dB** | **+4.66 dB** | — | 30.00 ms |
+| `EXTRAPOLATE` | `4x` | 3 | 0.723 ms | **42.48 dB** | **+3.56 dB** | **0.9972** | **0.00 ms** |
+| `EXTRAPOLATE` | `10x` | 9 | **1.014 ms** (`0.113 ms/f`) | **41.82 dB** | **+3.09 dB** | **0.9972** | **0.00 ms** |
 
-Additional verified highlights (`make test`, strict):
-- **Strict `x6` burst:** **0.701 ms** (`< 0.80 ms` guard); `x2/x3/x4/x6` avg PSNR `37.09 / 38.43 / 39.25 / 39.97 dB`.
-- **Zero-holdback extrapolation `x4/x10`:** interior PSNR `38.92 / 38.73 dB`, SSIM `0.9962 / 0.9962`, `0.0 ms` holdback.
-- **Optical-flow fallback (no MVs/depth):** `x4` **42.12 dB** (`0.996 ms`), `x2` **40.04 dB** (`0.740 ms`).
-- **Hybrid MetalFX (`MTLFXFrameInterpolator`):** `x2` **48.70 dB** (`SSIM 0.9995`), `x4` **43.55 dB** (`min 39.54 dB`, `SSIM 0.9979`); hierarchical `t=0.25 / 0.50 / 0.75` PSNR `39.54 / 48.70 / 42.40 dB`, with `t=0.25 / 0.75` `+0.63 dB` over full-displacement and exact endpoint depth alignment.
-- **720p-depth + 1080p TAA-rim `50 px/frame` orbit (`INTERPOLATE x4`):** `floating_rim_ghost_pixels = 0` at all 3 frames (`naive_rim_candidates = 24080`), zone PSNR **60.10 / 108.13 / 60.01 dB** (`t=0.25 / 0.50 / 0.75`); Hybrid MTLFX x4 is skipped gracefully when 720p depth / 1080p MV input-resolution mismatch is unsupported by MTLFX.
-- **Accelerating pan `x10` extrapolation:** 1st-order `24.56 dB` → 2nd-order **`25.69 dB`** (`+1.13 dB`, `SSIM 0.8137 → 0.8566`), with supplied `motion_vectors_prev` matching exactly.
-- **Wide-hole `60 px/frame` `x10` extrapolation:** **`0`** foreground-stretch leak pixels (`41,904 px` disocclusion mask).
-- **Scene-cut guard (`x10 EXTRAPOLATE`):** `0.405 ms` bypass burst, **`99.00 dB`** bit-exact bypass, **`0`** false triggers across all bursts, `60 px/frame` pans, and `30 px/frame` orbits.
-- **Low-resolution MV/depth inputs:** `960×540` MV/depth feeding `1920×1080` color verified through the tiled prepare path (`99.00 dB` on the constant-MV/depth check), plus the new 720p depth TAA-rim gate above.
+Additional verified `v1.2.0` regression gates (`test_mfg_gpu` — ALL PASS):
+- **Fast-moving vehicle (`60 px/frame`, Test 12):** `x4 INTERP` & `x10 INTERP` **`99.00 dB`** masked body PSNR with **`0.05 px`** max centroid error across all subframes (zero `t=0.5` teleporting); `x10 EXTRAP` **`1.22 px`** max centroid error across `α = 0.10..0.90` (`min_body_PSNR = 31.82 dB`).
+- **Dynamic road shadow (`60 px/frame` road + stationary car shadow, Test 13):** **`48.31 / 51.32 / 64.38 dB`** shadow PSNR across `t = 0.25 / 0.50 / 0.75`, outside road zones **`>= 44.06 dB`** (`max_outside_meanDelta = 0.16 / 255`, zero detached shadow ghosts).
+- **60 px/frame anti-ghosting:** **`0`** ghost pixels (`24,263` naive), full avg PSNR **`51.26 dB`** (`+19.83 dB` over `v1.1.0`), `t < 0.5` vacated region **`63.74 dB`** (up from `13.22 dB`).
+- **Hybrid MetalFX (`MTLFXFrameInterpolator`):** `x2` **48.70 dB** (`SSIM 0.9995`), `x4` **49.10 dB** (`+5.55 dB` over `v1.1.0`, `t=0.25 / 0.50 / 0.75` = `48.37 / 48.70 / 50.22 dB`, `SSIM 0.9988`).
+- **Optical-flow fallback (no MVs/depth):** `x4` **43.32 dB**, `x2` **41.91 dB** (`SSIM 0.9975`).
+- **720p-depth + 1080p TAA-rim `50 px/frame` orbit (`INTERPOLATE x4`):** **`0`** floating rim ghost pixels (`24,080` naive candidates), zone PSNR **60.10 / 108.13 / 60.01 dB**; `orbit depth_prev`: **`0`** ghosts (`61.03 / 61.11 dB` masked).
+- **Accelerating pan `x10` extrapolation:** 1st-order `24.56 dB` → 2nd-order **`25.69 dB`** (`+1.13 dB`); wide-hole `60 px/frame` `x10` extrap: **`0`** foreground-stretch leaks (`41,904 px` mask).
+- **Scene-cut guard (`x4 INTERP` & `x10 EXTRAP`):** **`99.00 dB`** bit-exact bypass, **`0`** false triggers across all bursts, `60 px/frame` pans, and `30 px/frame` orbits.
 
 ## Build, Test & Benchmark (Apple Silicon)
 

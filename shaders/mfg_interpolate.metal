@@ -22,8 +22,27 @@ struct MfgParams {
     uint out_count;            // v1.0: number of burst outputs (1..9)
     uint _pad_burst;
     float t_full;              // v1.1: global output timestamp in (0,1); 0 -> legacy t
+    uint splat_w;              // v1.2: half-res forward MV splat width (<= 1023)
+    uint splat_h;              // v1.2: half-res forward MV splat height (<= 1023)
+    uint splat_slice_stride;   // v1.2: splat_w * splat_h
+    uint has_splat;            // v1.2: splat table valid and bound
 };
-static_assert(sizeof(MfgParams) == 112, "MfgParams layout must match src/metal_mfg.m");
+static_assert(sizeof(MfgParams) == 128, "MfgParams layout must match src/metal_mfg.m");
+
+struct MfgSplatParams {
+    uint splat_w;
+    uint splat_h;
+    uint slice_stride;
+    uint out_count;
+    uint has_depth;
+    uint reversed_z;
+    uint is_extrap;
+    uint full_w;
+    uint full_h;
+    float mv_gain;
+    float out_t[9];
+};
+static_assert(sizeof(MfgSplatParams) == 76, "MfgSplatParams layout must match src/metal_mfg.m");
 
 struct MfgFlowParams {
     uint full_w;
@@ -64,6 +83,66 @@ struct MfgCutParams {
     float cut_threshold;
     uint _pad;
 };
+
+
+// ---------------------------------------------------------------------------
+// v1.2: Half-res atomic closest-depth forward MV splat.
+//
+// Every source cell (curr frame lattice) writes a 12-bit monotonic
+// closer-is-larger priority key + its 10-bit source coordinates into the
+// output cell where the motion carries it at each output timestamp. The
+// synthesis kernels then consult the winning closest surface instead of the
+// current pixel's (possibly background) motion vector, eliminating fast-moving
+// object stutter/teleporting at intermediate timestamps.
+// ---------------------------------------------------------------------------
+kernel void mfg_splat_clear(
+    constant MfgSplatParams &p [[buffer(0)]],
+    device uint *splat_buf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.splat_w || gid.y >= p.splat_h) return;
+    const uint idx = gid.y * p.splat_w + gid.x;
+    for (uint u = 0u; u < p.out_count; ++u) {
+        splat_buf[u * p.slice_stride + idx] = 0u;
+    }
+}
+
+kernel void mfg_splat_mv_burst(
+    texture2d<float, access::sample> mv_field [[texture(0)]],
+    texture2d<float, access::sample> depth_tex [[texture(1)]],
+    constant MfgSplatParams &p [[buffer(0)]],
+    device atomic_uint *splat_buf [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.splat_w || gid.y >= p.splat_h) return;
+    constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
+    const float2 splat_dims = float2(float(p.splat_w), float(p.splat_h));
+    const float2 uv_src = (float2(gid) + 0.5f) / splat_dims;
+    const float2 mv_full = mv_field.sample(nea, uv_src).xy;
+    const float mv_px_len = length(mv_full * float2(float(p.full_w), float(p.full_h)));
+    uint key;
+    if (p.has_depth != 0u) {
+        const float d = depth_tex.sample(nea, uv_src).x;
+        const float d_norm = (p.reversed_z != 0u) ? saturate(d) : (1.0f - saturate(d));
+        key = 1u + uint(clamp(sqrt(d_norm) * 4094.0f, 0.0f, 4094.0f));
+    } else {
+        key = 1u + uint(clamp(mv_px_len * 16.0f, 0.0f, 4094.0f));
+    }
+    const uint packed = (key << 20u) |
+                        ((gid.y & 0x3FFu) << 10u) |
+                        (gid.x & 0x3FFu);
+    for (uint u = 0u; u < p.out_count; ++u) {
+        const float shift = (p.is_extrap != 0u) ? (-p.out_t[u]) : (1.0f - p.out_t[u]);
+        const float2 dst_uv = uv_src + shift * mv_full;
+        if (dst_uv.x >= 0.0f && dst_uv.x < 1.0f &&
+            dst_uv.y >= 0.0f && dst_uv.y < 1.0f) {
+            const uint dx = min(uint(dst_uv.x * float(p.splat_w)), p.splat_w - 1u);
+            const uint dy = min(uint(dst_uv.y * float(p.splat_h)), p.splat_h - 1u);
+            atomic_fetch_max_explicit(&splat_buf[u * p.slice_stride + dy * p.splat_w + dx],
+                                      packed, memory_order_relaxed);
+        }
+    }
+}
 
 static inline float mfg_luma(float3 c) {
     return dot(c, float3(0.299f, 0.587f, 0.114f));
@@ -755,17 +834,104 @@ static inline void mfg_neighborhood_minmax(
 //   * The transition between the hard-selected sample and the soft blend is a
 //     smoothstep over the photometric consistency itself, so edges stay bilateral
 //     (no halos) while the disoccluded interior never mixes two surfaces.
+
+// v1.2 forward-splat lookup: decodes the winning half-res source cell, samples
+// its prepared full-interval MV, and (near disocclusions / static background
+// cells) searches the 4 cardinal half-res neighbours for a higher-priority
+// moving splat to close 1-cell edge cracks on fast-moving objects.
+struct MfgSplatResult {
+    uint packed;
+    float4 mv_s;
+    float2 mv_fwd;
+    bool valid;
+    bool neighbor_fill;
+};
+
+static inline MfgSplatResult mfg_lookup_splat_mv(
+    device const uint *splat_buf,
+    texture2d<float, access::sample> mv_field,
+    constant MfgParams &p,
+    uint slice_idx,
+    float2 uv,
+    float2 px_size,
+    float residual,
+    float lo
+) {
+    MfgSplatResult r;
+    r.packed = 0u;
+    r.mv_s = float4(0.0f);
+    r.mv_fwd = float2(0.0f);
+    r.valid = false;
+    r.neighbor_fill = false;
+    if (p.has_splat == 0u || p.splat_w == 0u || p.splat_h == 0u) return r;
+    constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
+    const int2 nmin = int2(0);
+    const int2 nmax = int2(int(p.splat_w) - 1, int(p.splat_h) - 1);
+    const float2 splat_dims = float2(float(p.splat_w), float(p.splat_h));
+    const int2 sc = clamp(int2(floor(uv * splat_dims)), nmin, nmax);
+    const uint slice_off = slice_idx * p.splat_slice_stride;
+    const int2 card[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    uint packed = splat_buf[slice_off + uint(sc.y) * p.splat_w + uint(sc.x)];
+    if (packed == 0u) {
+        for (uint i = 0u; i < 4u; ++i) {
+            const int2 q = clamp(sc + card[i], nmin, nmax);
+            const uint np = splat_buf[slice_off + uint(q.y) * p.splat_w + uint(q.x)];
+            packed = max(packed, np);
+        }
+    }
+    if (packed == 0u) return r;
+    uint src_x = packed & 0x3FFu;
+    uint src_y = (packed >> 10u) & 0x3FFu;
+    float2 src_uv = (float2(float(src_x), float(src_y)) + 0.5f) / splat_dims;
+    r.mv_s = mv_field.sample(nea, src_uv);
+    r.mv_fwd = r.mv_s.xy * p.mv_gain;
+    if (residual > lo && length(r.mv_fwd * px_size) <= 1.5f) {
+        uint best_packed = packed;
+        MfgSplatResult best = r;
+        bool found = false;
+        for (uint i = 0u; i < 4u; ++i) {
+            const int2 q = clamp(sc + card[i], nmin, nmax);
+            const uint np = splat_buf[slice_off + uint(q.y) * p.splat_w + uint(q.x)];
+            if (np > best_packed) {
+                const uint nsx = np & 0x3FFu;
+                const uint nsy = (np >> 10u) & 0x3FFu;
+                const float2 nsrc = (float2(float(nsx), float(nsy)) + 0.5f) / splat_dims;
+                const float4 nms = mv_field.sample(nea, nsrc);
+                const float2 nmv = nms.xy * p.mv_gain;
+                if (length(nmv * px_size) > 1.5f) {
+                    best_packed = np;
+                    best.packed = np;
+                    best.mv_s = nms;
+                    best.mv_fwd = nmv;
+                    best.valid = true;
+                    best.neighbor_fill = true;
+                    found = true;
+                }
+            }
+        }
+        if (found) {
+            r = best;
+            packed = best_packed;
+        }
+    }
+    r.packed = packed;
+    r.valid = true;
+    return r;
+}
+
 static inline float3 mfg_interpolate_pixel(
     texture2d<float, access::sample> color_prev,
     texture2d<float, access::sample> color_curr,
     texture2d<float, access::sample> mv_field,
     texture2d<float, access::sample> depth_tex,
     texture2d<float, access::sample> depth_prev_tex,
+    device const uint *splat_buf,
     constant MfgParams &p,
     float2 inv_size,
     float2 uv,
     float4 mv_s0,
-    float t
+    float t,
+    uint slice_idx
 ) {
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
@@ -850,6 +1016,76 @@ static inline float3 mfg_interpolate_pixel(
     float strict = clamp(p.ghosting_strictness, 0.0f, 1.0f);
     float lo = mix(0.100f, 0.030f, strict); // consistent below lo
     float hi = mix(0.300f, 0.090f, strict); // unreliable above hi
+
+    // ------------------------------------------------------------------
+    // v1.2 forward-splat MV override: recover fast-moving surfaces whose
+    // current pixel MV is background, using the closest-depth splat winner.
+    // ------------------------------------------------------------------
+    if (p.has_splat != 0u) {
+        const float2 px_size = float2(float(p.width), float(p.height));
+        const MfgSplatResult spl = mfg_lookup_splat_mv(splat_buf, mv_field, p,
+                                                       slice_idx, uv, px_size,
+                                                       residual, lo);
+        if (spl.valid) {
+            const float2 mv_fwd = spl.mv_fwd;
+            const float mv_fwd_px = length(mv_fwd * px_size);
+            const float mv_diff_px = length((mv_fwd - mv) * px_size);
+            if (mv_fwd_px > 1.5f && mv_diff_px > 1.5f) {
+                const float2 uv_prev_f = uv + t * mv_fwd;
+                const float2 uv_curr_f = uv - (1.0f - t) * mv_fwd;
+                const bool oob_prev_f = (uv_prev_f.x < 0.0f || uv_prev_f.x > 1.0f ||
+                                         uv_prev_f.y < 0.0f || uv_prev_f.y > 1.0f);
+                const bool oob_curr_f = (uv_curr_f.x < 0.0f || uv_curr_f.x > 1.0f ||
+                                         uv_curr_f.y < 0.0f || uv_curr_f.y > 1.0f);
+                if (!oob_prev_f && !oob_curr_f) {
+                    const float4 c_prev_f = color_prev.sample(lin, uv_prev_f);
+                    const float4 c_curr_f = color_curr.sample(lin, uv_curr_f);
+                    const float3 df = abs(c_prev_f.rgb - c_curr_f.rgb);
+                    const float err_f = dot(df, float3(0.299f, 0.587f, 0.114f)) +
+                                        0.5f * max(max(df.r, df.g), df.b);
+                    const uint ssx = spl.packed & 0x3FFu;
+                    const uint ssy = (spl.packed >> 10u) & 0x3FFu;
+                    const float2 src_uv = (float2(float(ssx), float(ssy)) + 0.5f) /
+                                          float2(float(p.splat_w), float(p.splat_h));
+                    const float d_splat = has_depth_ref ? depth_tex.sample(nea, src_uv).x : 0.0f;
+                    const float d_back = has_depth_ref ? depth_tex.sample(nea, uv_d_curr).x : 0.0f;
+                    const float occ_t = max(0.004f, 0.03f * max(abs(d_splat), abs(d_back)));
+                    const bool splat_closer = has_depth_ref
+                        ? (rev_z_ref ? (d_splat > d_back + occ_t) : (d_splat < d_back - occ_t))
+                        : true;
+                    const bool accept = spl.neighbor_fill
+                        ? (splat_closer && err_f < lo)
+                        : ((err_f < residual * 0.70f && err_f < hi &&
+                            (splat_closer || err_f < lo)) ||
+                           (splat_closer && err_f < lo * 1.5f));
+                    if (accept) {
+                        mv = mv_fwd;
+                        mv_s2 = spl.mv_s;
+                        uv_prev = uv_prev_f;
+                        uv_curr = uv_curr_f;
+                        uv_prev_c = uv_prev_f;
+                        uv_curr_c = uv_curr_f;
+                        oob_prev = false;
+                        oob_curr = false;
+                        c_prev = c_prev_f;
+                        c_curr = c_curr_f;
+                        residual = err_f;
+                        if (p.t_full > 0.0f) {
+                            const float2 mv_full_s = mv_s2.xy;
+                            uv_d_prev = clamp(uv + p.t_full * mv_full_s, float2(0.0f), float2(1.0f));
+                            uv_d_curr = clamp(uv - (1.0f - p.t_full) * mv_full_s, float2(0.0f), float2(1.0f));
+                        } else {
+                            uv_d_prev = uv_prev_c;
+                            uv_d_curr = uv_curr_c;
+                        }
+                        depth_edge = spl.mv_s.z;
+                        mv_div_px = spl.mv_s.w * p.mv_gain;
+                        mv_guard = smoothstep(div_thresh, div_thresh * 2.5f, mv_div_px);
+                    }
+                }
+            }
+        }
+    }
     float inconsistency = smoothstep(lo, hi, residual);
     float consistency = 1.0f - inconsistency;
 
@@ -861,6 +1097,7 @@ static inline float3 mfg_interpolate_pixel(
 
     float3 result_rgb;
     float w_curr = t;
+    float shadow_anchor_w = 0.0f;
 
     if (oob_prev && !oob_curr) {
         // Previous sample does not exist -> current frame is the only truth.
@@ -878,6 +1115,8 @@ static inline float3 mfg_interpolate_pixel(
         // pixels keep the plain temporal blend, so we skip 8 depth taps there.
         bool curr_is_bg_edge = false; // this pixel is background exposed now
         bool curr_is_fg_edge = false; // this pixel is foreground that just covered bg
+        bool prev_is_occluder = false;
+        bool curr_is_occluder = false;
         float d_curr = 0.0f;
         bool depth_ready = false;
         if (has_depth && soft < 0.995f) {
@@ -941,8 +1180,8 @@ static inline float3 mfg_interpolate_pixel(
                 }
             }
             float occ_thresh = max(0.004f, 0.03f * max(abs(dc), abs(dp)));
-            bool prev_is_occluder = reversed_z ? (dp > dc + occ_thresh) : (dp < dc - occ_thresh);
-            bool curr_is_occluder = reversed_z ? (dc > dp + occ_thresh) : (dc < dp - occ_thresh);
+            prev_is_occluder = reversed_z ? (dp > dc + occ_thresh) : (dp < dc - occ_thresh);
+            curr_is_occluder = reversed_z ? (dc > dp + occ_thresh) : (dc < dp - occ_thresh);
             if (prev_is_occluder) {
                 w_hard = 1.0f;
                 soft = 0.0f;
@@ -957,15 +1196,54 @@ static inline float3 mfg_interpolate_pixel(
                 w_hard = 0.0f;
             }
         }
+        // v1.2: with depth_curr only, a static flat background pixel whose
+        // photometric residual is high because the previous frame held a fast
+        // moving foreground (the now-vacated strip) must show the current
+        // background at early t as well, instead of a prev-frame ghost.
+        if (!has_depth_prev && has_depth && p.has_splat != 0u &&
+            !prev_is_occluder && !curr_is_occluder && depth_edge < 0.15f &&
+            residual > hi &&
+            length(mv * float2(float(p.width), float(p.height))) <= 3.0f) {
+            w_hard = 1.0f;
+        }
 
         w_curr = mix(w_hard, t, soft);
         // v1.0 hot-path polish: reuse the already-fetched c_curr sample for
         // the high-consistency interior path instead of re-sampling color_curr.
         result_rgb = mix(c_prev.rgb, c_curr.rgb, w_curr);
 
+        // ------------------------------------------------------------------
+        // v1.2 dynamic shadow / reflection anchor: a stationary shadow cast on
+        // a fast-scrolling road inherits the receiver's MV, so the warped path
+        // displaces the shadow with the road. Where the surface is flat/non-
+        // occluded and the unwarped prev/curr samples agree far better than
+        // the warped pair, anchor to the temporal blend of the unwarped colors.
+        // ------------------------------------------------------------------
+        bool flat_non_occluded = (!prev_is_occluder && !curr_is_occluder &&
+                                  depth_edge < 0.15f);
+        if (flat_non_occluded && residual > lo &&
+            length(mv * float2(float(p.width), float(p.height))) > 3.0f) {
+            float3 c_prev0 = color_prev.sample(lin, uv).rgb;
+            float3 c_curr0 = color_curr.sample(lin, uv).rgb;
+            float3 d0 = abs(c_prev0 - c_curr0);
+            float err0 = dot(d0, float3(0.299f, 0.587f, 0.114f)) +
+                         0.5f * max(max(d0.r, d0.g), d0.b);
+            float shadow_w = smoothstep(0.55f * residual, 0.20f * residual, err0) *
+                             smoothstep(lo, hi, residual) *
+                             (1.0f - saturate(depth_edge * 6.0f));
+            if (shadow_w > 0.01f) {
+                float3 anchored_rgb = mix(c_prev0, c_curr0, t);
+                result_rgb = mix(result_rgb, anchored_rgb, shadow_w);
+                shadow_anchor_w = shadow_w;
+            }
+        }
+
         // Disocclusion hole fill. Hard-selected sample first, then a bilateral fill
         // from the *same* side only (never an average across the occlusion edge).
         float hole = inconsistency * max(mv_guard, max(depth_edge, 0.35f * inconsistency));
+        if (shadow_anchor_w > 0.01f) {
+            hole *= (1.0f - shadow_anchor_w);
+        }
         if (hole > 0.002f) {
             bool use_curr_side = (w_curr >= 0.5f);
             bool fill_bg = curr_is_bg_edge;
@@ -989,6 +1267,9 @@ static inline float3 mfg_interpolate_pixel(
     // / non-occluded source side so a phantom colour from the other surface cannot
     // survive across the silhouette.
     float clamp_gate = saturate(max(inconsistency * 2.0f, guard));
+    if (shadow_anchor_w > 0.01f) {
+        clamp_gate *= (1.0f - shadow_anchor_w);
+    }
     if (clamp_gate > 0.004f && soft < 0.999f) {
         bool use_curr_nb = (w_curr >= 0.5f);
         float3 nmin, nmax;
@@ -1038,6 +1319,7 @@ kernel void mfg_interpolate_frame(
     texture2d<float, access::sample> depth_prev_tex [[texture(5)]],
     constant MfgParams &p [[buffer(0)]],
     constant MfgCutState *cut_state [[buffer(1)]],
+    device const uint *splat_buf [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.width || gid.y >= p.height) return;
@@ -1056,8 +1338,8 @@ kernel void mfg_interpolate_frame(
     // Motion vector convention: mv points from curr pixel -> prev pixel (uv_prev = uv_curr + mv).
     float4 mv_s0 = mv_field.sample(lin, uv);
     float3 result_rgb = mfg_interpolate_pixel(color_prev, color_curr, mv_field,
-                                              depth_tex, depth_prev_tex, p,
-                                              inv_size, uv, mv_s0, p.t);
+                                              depth_tex, depth_prev_tex, splat_buf, p,
+                                              inv_size, uv, mv_s0, p.t, 0u);
     out_color.write(float4(result_rgb, 1.0f), gid);
 }
 
@@ -1080,6 +1362,7 @@ kernel void mfg_interpolate_burst(
     texture2d<float, access::sample> depth_prev_tex [[texture(13)]],
     constant MfgParams &p [[buffer(0)]],
     constant MfgCutState *cut_state [[buffer(1)]],
+    device const uint *splat_buf [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.width || gid.y >= p.height) return;
@@ -1101,8 +1384,8 @@ kernel void mfg_interpolate_burst(
     float4 mv_s0 = mv_field.sample(lin, uv);
     for (uint u = 0u; u < p.out_count; ++u) {
         float3 rgb = mfg_interpolate_pixel(color_prev, color_curr, mv_field,
-                                           depth_tex, depth_prev_tex, p,
-                                           inv_size, uv, mv_s0, p.out_t[u]);
+                                           depth_tex, depth_prev_tex, splat_buf, p,
+                                           inv_size, uv, mv_s0, p.out_t[u], u);
         mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
                            u, float4(rgb, 1.0f), gid);
     }
@@ -1129,6 +1412,7 @@ static inline float3 mfg_extrapolate_pixel(
     texture2d<float, access::sample> depth_tex,
     texture2d<float, access::sample> depth_prev_tex,
     texture2d<float, access::sample> mv_field_prev,
+    device const uint *splat_buf,
     constant MfgParams &p,
     float2 inv_size,
     float2 uv,
@@ -1137,7 +1421,8 @@ static inline float3 mfg_extrapolate_pixel(
     bool has_depth,
     bool reversed_z,
     bool accel_active,
-    float alpha
+    float alpha,
+    uint slice_idx
 ) {
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler nea(coord::normalized, address::clamp_to_edge, filter::nearest);
@@ -1182,6 +1467,43 @@ static inline float3 mfg_extrapolate_pixel(
     const float depth_edge = max(mv_s0.z, max(mv_s1.z, mv_s2.z));
     const float mv_div_px = max(mv_s0.w, max(mv_s1.w, mv_s2.w)) * p.mv_gain;
 
+    // v1.2 forward-splat MV override for extrapolation: a fast-moving object's
+    // future footprint sits over background pixels in the current frame, so pull
+    // its closer foreground splat MV before the disocclusion hole test.
+    bool splat_applied = false;
+    if (p.has_splat != 0u) {
+        const float2 px_size = float2(float(p.width), float(p.height));
+        const MfgSplatResult spl = mfg_lookup_splat_mv(splat_buf, mv_field, p,
+                                                       slice_idx, uv, px_size,
+                                                       0.0f, 1.0f);
+        if (spl.valid) {
+            const float2 mv_fwd = spl.mv_fwd;
+            if (length(mv_fwd * px_size) > 1.5f &&
+                length((mv_fwd - mv) * px_size) > 1.5f) {
+                const uint ssx = spl.packed & 0x3FFu;
+                const uint ssy = (spl.packed >> 10u) & 0x3FFu;
+                const float2 src_uv = (float2(float(ssx), float(ssy)) + 0.5f) /
+                                      float2(float(p.splat_w), float(p.splat_h));
+                bool splat_closer = true;
+                if (has_depth) {
+                    const float d_splat = depth_tex.sample(nea, src_uv).x;
+                    const float occ_thresh = max(0.004f, 0.03f * max(abs(d_here), abs(d_splat)));
+                    splat_closer = reversed_z ? (d_splat > d_here + occ_thresh)
+                                              : (d_splat < d_here - occ_thresh);
+                }
+                const float2 uv_fwd = uv + alpha * mv_fwd;
+                const bool fwd_oob = (uv_fwd.x < 0.0f || uv_fwd.x > 1.0f ||
+                                      uv_fwd.y < 0.0f || uv_fwd.y > 1.0f);
+                if (splat_closer && !fwd_oob) {
+                    mv = mv_fwd;
+                    uv_src = uv_fwd;
+                    mv_s2 = spl.mv_s;
+                    splat_applied = true;
+                }
+            }
+        }
+    }
+
     // Detect newly vacated background holes behind moving foreground silhouettes:
     // if our backward lookup landed on a closer foreground surface while the pixel
     // itself sits on a motion/depth boundary (or `mv_s2` disagrees sharply with `mv_s0`),
@@ -1198,7 +1520,7 @@ static inline float3 mfg_extrapolate_pixel(
         const float mv_jump_px = length(mv_diff_px);
         // v1.0 early-out: the hole path requires a >2 px MV jump, so smooth
         // pixels skip the extra depth fetch and occlusion test entirely.
-        if (mv_jump_px > 2.0f) {
+        if (mv_jump_px > 2.0f && !splat_applied) {
             const float2 uv_src_c = clamp(uv_src, float2(0.0f), float2(1.0f));
             const float d_src = depth_tex.sample(nea, uv_src_c).x;
             const float occ_thresh = max(0.005f, 0.035f * max(abs(d_here), abs(d_src)));
@@ -1377,6 +1699,7 @@ kernel void mfg_extrapolate_frame(
     constant MfgParams &p [[buffer(0)]],
     constant MfgCutState *cut_state [[buffer(1)]],
     constant uint *accel_state [[buffer(2)]],
+    device const uint *splat_buf [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.width || gid.y >= p.height) return;
@@ -1400,8 +1723,8 @@ kernel void mfg_extrapolate_frame(
     const bool accel_active = (accel_state[0] != 0u);
     float3 rgb = mfg_extrapolate_pixel(color_prev, color_curr, mv_field,
                                        depth_tex, depth_prev_tex, mv_field_prev,
-                                       p, inv_size, uv, mv_s0, d_here,
-                                       has_depth, reversed_z, accel_active, p.t);
+                                       splat_buf, p, inv_size, uv, mv_s0, d_here,
+                                       has_depth, reversed_z, accel_active, p.t, 0u);
     out_color.write(float4(rgb, 1.0f), gid);
 }
 
@@ -1426,6 +1749,7 @@ kernel void mfg_extrapolate_burst(
     constant MfgParams &p [[buffer(0)]],
     constant MfgCutState *cut_state [[buffer(1)]],
     constant uint *accel_state [[buffer(2)]],
+    device const uint *splat_buf [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.width || gid.y >= p.height) return;
@@ -1453,8 +1777,8 @@ kernel void mfg_extrapolate_burst(
     for (uint u = 0u; u < p.out_count; ++u) {
         float3 rgb = mfg_extrapolate_pixel(color_prev, color_curr, mv_field,
                                            depth_tex, depth_prev_tex, mv_field_prev,
-                                           p, inv_size, uv, mv_s0, d_here,
-                                           has_depth, reversed_z, accel_active, p.out_t[u]);
+                                           splat_buf, p, inv_size, uv, mv_s0, d_here,
+                                           has_depth, reversed_z, accel_active, p.out_t[u], u);
         mfg_write_outputs9(out0, out1, out2, out3, out4, out5, out6, out7, out8,
                            u, float4(rgb, 1.0f), gid);
     }
